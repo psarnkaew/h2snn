@@ -907,6 +907,16 @@ class DataConfig:
     # HGB's runner re-draws its training negatives every epoch (spec v1.16 K3): the default.
     neg_sampling_mode: str = "resample_each_epoch"   # "resample_each_epoch" | "fixed"
     neg_sampling_ratio: int = 1
+    # Win-plan card I (H2S-NN's transductive LP trainer only; all off by default):
+    # I2 the share of each positive's training negatives drawn hard (a tail reached by a 3-hop walk
+    # head-tail-head-tail on the training positives, 2-hop for a same-type relation; a known positive
+    # is replaced by the uniform draw); I3 the training loss (`bce`, `bpr` or `margin` with
+    # `lp_margin`); I4 `role` = separate head / tail endpoint projections. Validation and test
+    # negatives do not depend on them.
+    hard_neg_fraction: float = 0.0
+    lp_loss: str = "bce"
+    lp_margin: float = 1.0
+    link_endpoint_projection: str = "shared"
     # Positive links per optimizer step (spec v1.15 §6, J5: HGB's LP default 8,192; not tuned).
     # For H2S-NN one step is one solve on the whole message graph.
     link_batch_size: int = LP_POSITIVES_PER_STEP
@@ -1009,6 +1019,10 @@ class DataConfig:
             decoder_type=str(raw.get("decoder_type", "dot")),
             neg_sampling_mode=str(raw.get("neg_sampling_mode", "resample_each_epoch")),
             neg_sampling_ratio=int(raw.get("neg_sampling_ratio", 1)),
+            hard_neg_fraction=float(raw.get("hard_neg_fraction", 0.0)),
+            lp_loss=str(raw.get("lp_loss", "bce")),
+            lp_margin=float(raw.get("lp_margin", 1.0)),
+            link_endpoint_projection=str(raw.get("link_endpoint_projection", "shared")),
             link_val_ratio=float(raw.get("link_val_ratio", 0.09)),
             link_test_ratio=float(raw.get("link_test_ratio", 0.10)),
             link_batch_size=int(raw.get("link_batch_size", LP_POSITIVES_PER_STEP)),
@@ -1197,8 +1211,14 @@ class DataConfig:
             # Spec v1.22 W2 (M3a-fix F1): concat_mlp is removed; the decoder is dot or DistMult.
             if self.decoder_type == "concat_mlp":
                 raise ValueError(REMOVED_DECODER_MESSAGE.format(where="data.decoder_type"))
-            if self.decoder_type not in {"dot", "distmult"}:
+            if self.decoder_type not in {"dot", "distmult", "pair_mlp"}:  # pair_mlp: win-plan card I1
                 raise ValueError("Unsupported data.decoder_type.")
+            if not 0.0 <= self.hard_neg_fraction <= 1.0:
+                raise ValueError("data.hard_neg_fraction must be in [0, 1].")
+            if self.lp_loss not in {"bce", "bpr", "margin"}:
+                raise ValueError("data.lp_loss must be one of bce, bpr, margin.")
+            if self.link_endpoint_projection not in {"shared", "role"}:
+                raise ValueError("data.link_endpoint_projection must be shared or role.")
             if self.link_batch_size < 1:
                 raise ValueError("data.link_batch_size must be >= 1.")
             if not (
@@ -1803,7 +1823,14 @@ REGULARISATION_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
 )
 FULL_BATCH_NC_ONLY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = REGULARISATION_PACK_KEYS[1:]
 #: Win-plan card C: keys with their off values, dropped at off from the fingerprint view as the pack keys are.
-WINPLAN_C_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = ((("min_epochs",), 0),)
+WINPLAN_C_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
+    (("min_epochs",), 0),
+    # win-plan card I (LP head options)
+    (("data", "hard_neg_fraction"), 0.0), (("data", "lp_loss"), "bce"), (("data", "lp_margin"), 1.0),
+    (("data", "link_endpoint_projection"), "shared"),
+)
+#: Win-plan card I: the LP head options with their off values (refused off the transductive LP trainer).
+WINPLAN_I_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = WINPLAN_C_KEYS[1:]
 
 
 def pack_setting(cfg: Any, path: tuple[str, ...]) -> Any:

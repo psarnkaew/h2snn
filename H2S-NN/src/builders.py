@@ -165,6 +165,11 @@ def build_experiment_components(
             raise ValueError("optim.scheduler is not supported on the large LP tasks (LinkEpochLoop).")
         if cfg.min_epochs:  # win-plan card C: the transductive LP trainer only
             raise ValueError("min_epochs is not supported on the large LP tasks (LinkEpochLoop).")
+        from src.configs.config import WINPLAN_I_KEYS  # win-plan card I: transductive LP only
+
+        if cfg.data.decoder_type == "pair_mlp" or any(getattr(cfg.data, path[-1]) != off
+                                                      for path, off in WINPLAN_I_KEYS):
+            raise ValueError("The win-plan card I LP head options are not supported on the large LP tasks.")
         logger = build_logger(cfg)
         checkpointer = _checkpointer(cfg)
         trainer_large = LargeLinkTrainer(model, optimizer, cfg, logger, checkpointer)

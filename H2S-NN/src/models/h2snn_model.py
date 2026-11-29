@@ -518,6 +518,9 @@ class H2SNN(nn.Module):
                 input_dim=representation_dim,
                 decoder_type=config.data.decoder_type,
                 num_relations=dims.num_target_relations,
+                endpoint_projection=config.data.link_endpoint_projection,  # win-plan card I4
+                pair_hidden_dim=model_config.classifier_hidden_dim,  # I1 (pair_mlp) only
+                pair_dropout=model_config.classifier_dropout,
             )
         elif self.task_type == _GRAPH_CLASSIFICATION:
             self.graph_readout = GraphReadout(
