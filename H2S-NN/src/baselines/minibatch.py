@@ -609,13 +609,14 @@ _INPUT_LAYER_PATHS = ("fc_list", "i2h", "input_projection.projections")
 
 def accept_node_ids(model: torch.nn.Module) -> torch.nn.Module:
     """Let `model`'s per-type input Linears take node ids (`batch_type_inputs(..., ids=True)`): each `nn.Linear` there
-    becomes an `IndexLinear` in place, so its parameters (names, shapes, seeded init) are unchanged."""
+    becomes an `IndexLinear` in place, so its parameters (names, shapes, seeded init) are unchanged. A model that is
+    itself a `ModuleList` is taken as the layer list."""
     found = False
-    for path in _INPUT_LAYER_PATHS:
+    for path in ("",) + _INPUT_LAYER_PATHS:
         layers: Any = model
-        for name in path.split("."):
+        for name in filter(None, path.split(".")):
             layers = getattr(layers, name, None)
-        if layers is None:
+        if layers is None or (not path and not isinstance(layers, torch.nn.ModuleList)):
             continue
         found = True
         for layer in layers:
