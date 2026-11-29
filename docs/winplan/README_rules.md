@@ -17,6 +17,16 @@
   - You may cancel your **own** pending lab jobs to move them.
   - Never cancel another card's or another session's jobs.
 
+## Lab cluster: closed to this project (author, 2026-11-29 evening)
+- **Do not submit anything to the lab Slurm cluster:** no training, no timing runs, no test suites. The lab is kept for small projects and other work.
+- Everything runs on TSUBAME. The lab login node is only for editing, git, and small CPU checks under about 1 GB.
+- **The full test suite also runs on TSUBAME,** as one line of your run list on a clean checkout of your sha. Use one task, `h_rt` 3:00:00, and write the log to `$WP/<CARD>/suite.log`:
+
+  ```
+  <sha> - python -m unittest discover -s tests -t . > $WP/<CARD>/suite.log 2>&1
+  ```
+- Any Slurm instruction below is superseded by this section.
+
 ## TSUBAME gpu_1 (author, 2026-11-29: every card may use it)
 Toolkit: `/mnt/data/peeradon/h2snn-analysis/winplan_2026-11-29/bin/`. On TSUBAME, `$W` = `${HOME/home/work}` and `$WP` = `$W/winplan`.
 1. **`bash bin/t4_push.sh <CARD>`.** It copies your analysis dir (without `experiments/`, `logs/`, `t4/` and checkpoints), plus `bin/t4` and `inputs_t4`, to `$WP/<CARD>`. Lab paths in text files are rewritten to TSUBAME paths on arrival. Push again after every config change.
