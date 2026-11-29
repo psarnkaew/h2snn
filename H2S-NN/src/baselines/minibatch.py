@@ -627,7 +627,7 @@ def accept_node_ids(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
-def batch_type_inputs(batch: Any, node_types: tuple[str, ...], num_nodes: dict[str, int],
+def batch_type_inputs(batch: Any, node_types: tuple[str, ...], num_nodes: dict[str, int], *,
                       ids: bool = False) -> list[torch.Tensor]:
     """Per-type input rows of a sampled batch in `node_types` order: the type's `x`, or the one-hot rows of its sampled
     node ids for a featureless type (HGB's identity encoding of attribute-less types, `bundles.build_homogeneous_view`;
@@ -640,9 +640,9 @@ def batch_type_inputs(batch: Any, node_types: tuple[str, ...], num_nodes: dict[s
         if x is None and ids:
             x = store.n_id
         elif x is None:
-            ids = store.n_id
-            x = torch.zeros(ids.numel(), num_nodes[node_type])
-            x[torch.arange(ids.numel()), ids] = 1.0
+            n_id = store.n_id
+            x = torch.zeros(n_id.numel(), num_nodes[node_type])
+            x[torch.arange(n_id.numel()), n_id] = 1.0
         rows.append(x)
     return rows
 
