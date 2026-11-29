@@ -1612,8 +1612,18 @@ class OptimConfig:
     # theta_ema <- beta theta_ema + (1 - beta) theta; evaluation, selection and the best checkpoint
     # use theta_ema. 0 (default) = off.
     ema_decay: float = 0.0
+    # Win-plan card E (training recipe). `scheduler: warmup_cosine` = linear warmup over the first
+    # 5% of `epochs`, then cosine decay to 0 at `epochs` (builders.build_scheduler).
+    # `label_smoothing`: CrossEntropyLoss(label_smoothing=...), full-batch NC trainer only; 0 = off.
+    # `adam_beta2`: the second Adam/AdamW beta; 0.999 (= the torch default) = off.
+    label_smoothing: float = 0.0
+    adam_beta2: float = 0.999
 
     def __post_init__(self) -> None:
+        if not 0.0 <= self.label_smoothing < 1.0:
+            raise ValueError(f"optim.label_smoothing must be in [0, 1), got {self.label_smoothing}.")
+        if not 0.0 < self.adam_beta2 < 1.0:
+            raise ValueError(f"optim.adam_beta2 must be in (0, 1), got {self.adam_beta2}.")
         if not self.scalar_lr_scale > 0.0:
             raise ValueError(
                 f"optim.scalar_lr_scale must be positive, got {self.scalar_lr_scale}."
@@ -1632,6 +1642,8 @@ class OptimConfig:
             grad_clip=float(raw.get("grad_clip", 0.0)),
             scalar_lr_scale=float(raw.get("scalar_lr_scale", 10.0)),
             ema_decay=float(raw.get("ema_decay", 0.0)),
+            label_smoothing=float(raw.get("label_smoothing", 0.0)),
+            adam_beta2=float(raw.get("adam_beta2", 0.999)),
         )
 
 
@@ -1793,6 +1805,13 @@ REGULARISATION_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("checkpoint_smoothing",), 1),
 )
 FULL_BATCH_NC_ONLY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = REGULARISATION_PACK_KEYS[1:]
+# Win-plan card E keys and their off values: dropped from the tuning fingerprint at off (as the card-23
+# keys), so configurations without them keep their fingerprints. `label_smoothing` is full-batch NC only.
+RECIPE_E_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
+    (("optim", "label_smoothing"), 0.0),
+    (("optim", "adam_beta2"), 0.999),
+)
+RECIPE_E_FULL_BATCH_NC_ONLY: tuple[str, ...] = ("label_smoothing",)
 
 
 def pack_setting(cfg: Any, path: tuple[str, ...]) -> Any:
@@ -1816,6 +1835,8 @@ def reject_full_batch_nc_options(cfg: "TrainConfig", trainer: str) -> None:
     """Card 23: C4-C6 (`data.eval_draws`, `optim.ema_decay`, `checkpoint_smoothing`) exist in the full-batch
     NC trainer only; `trainer` (any other) raises if one of them is set to a value other than off."""
     on = [".".join(path) for path, off in FULL_BATCH_NC_ONLY_KEYS if pack_setting(cfg, path) != off]
+    optim = getattr(cfg, "optim", None)
+    on += [f"optim.{name}" for name in RECIPE_E_FULL_BATCH_NC_ONLY if getattr(optim, name, 0.0) != 0.0]
     if on:
         offs = ", ".join(".".join(path) + f": {off}" for path, off in FULL_BATCH_NC_ONLY_KEYS)
         raise ValueError(f"{', '.join(on)} (card 23 C4-C6) belong to the full-batch node-classification "
@@ -1827,7 +1848,7 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
     values: the view the tuning fingerprints hash, so a configuration without the pack keeps its
     `b0f13fb` fingerprint (existing sweeps resume unchanged). A key set to another value stays."""
     out = dict(payload)
-    for path, off in REGULARISATION_PACK_KEYS:
+    for path, off in REGULARISATION_PACK_KEYS + RECIPE_E_KEYS:
         *sections, key = path
         parent: Any = out
         for name in sections:

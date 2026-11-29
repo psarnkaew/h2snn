@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 
 from src.configs.config import LARGE_LP_DATASETS, TrainConfig
@@ -60,11 +62,31 @@ def build_optimizer(
     cfg: TrainConfig,
 ) -> torch.optim.Optimizer:
     groups = build_parameter_groups(model, cfg)
+    # Card E4: `optim.adam_beta2` (0.999 = the torch default, then no `betas` argument is passed).
+    extra = {} if cfg.optim.adam_beta2 == 0.999 else {"betas": (0.9, cfg.optim.adam_beta2)}
     if cfg.optim.name == "adam":
-        return torch.optim.Adam(groups, lr=cfg.optim.lr, weight_decay=cfg.optim.weight_decay)
+        return torch.optim.Adam(groups, lr=cfg.optim.lr, weight_decay=cfg.optim.weight_decay, **extra)
     if cfg.optim.name == "adamw":
-        return torch.optim.AdamW(groups, lr=cfg.optim.lr, weight_decay=cfg.optim.weight_decay)
+        return torch.optim.AdamW(groups, lr=cfg.optim.lr, weight_decay=cfg.optim.weight_decay, **extra)
     raise ValueError(f"Unsupported optimizer '{cfg.optim.name}'.")
+
+
+WARMUP_FRACTION = 0.05  # card E1: warmup over the first 5% of the epochs
+
+
+def warmup_cosine_factor(epochs: int):
+    """Card E1: the lr multiplier at scheduler step e (one step per epoch). Linear warmup
+    (e + 1) / W for e < W = max(1, round(WARMUP_FRACTION * epochs)), then
+    0.5 (1 + cos(pi (e - W) / (epochs - W))), reaching 0 at e = epochs."""
+    warmup = max(1, round(WARMUP_FRACTION * epochs))
+    span = max(1, epochs - warmup)
+
+    def factor(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / warmup
+        return 0.5 * (1.0 + math.cos(math.pi * min(1.0, (step - warmup) / span)))
+
+    return factor
 
 
 def build_scheduler(
@@ -75,6 +97,8 @@ def build_scheduler(
         return None
     if cfg.optim.scheduler == "cosine":
         return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
+    if cfg.optim.scheduler == "warmup_cosine":  # card E1: linear warmup, then cosine decay to 0
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, warmup_cosine_factor(cfg.epochs))
     if cfg.optim.scheduler == "step":
         return torch.optim.lr_scheduler.StepLR(optimizer, step_size=max(1, cfg.epochs // 4), gamma=0.5)
     if cfg.optim.scheduler == "reduce_on_plateau":

@@ -409,7 +409,9 @@ def build_trainer(
     logger: ExperimentLogger,
     checkpointer: Checkpointer,
 ) -> Trainer:
-    criterion = nn.CrossEntropyLoss()
+    # Card E2: `optim.label_smoothing` (0 = off: the plain CrossEntropyLoss of before).
+    smoothing = cfg.optim.label_smoothing
+    criterion = nn.CrossEntropyLoss(label_smoothing=smoothing) if smoothing > 0.0 else nn.CrossEntropyLoss()
     return Trainer(
         model=model,
         optimizer=optimizer,
