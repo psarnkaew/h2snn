@@ -1387,6 +1387,12 @@ class ModelConfig:
     # Card 23 C1: dropout on each featured type's raw input features, before its Linear
     # (`TypeSpecificNodeEncoder`); 0 (default) = off, no RNG drawn.
     input_dropout: float = 0.0
+    # Win-plan card B (B3): the input layer of a graph whose every node type is featureless
+    # (`in_channels == 0`, Freebase). "embedding" (default) = one nn.Embedding(N, d) at PyTorch's
+    # N(0, 1) init, h0 = its rows (the path of fe25277). "hgb_linear" = HGB GCN's one-hot -> Linear:
+    # per type, rows at Xavier-normal init (gain 1.414, fan_in n_t, fan_out d) plus a per-type bias at
+    # nn.Linear's default init, h0 = row + bias of the node's type.
+    featureless_input: str = "embedding"
     # Hidden width of the node->edge map MLPs (and of the free-map ablation's MLP).
     edge_mlp_hidden_dim: int = 128
     # Hidden width of the positional path encoder that feeds the path gate w_f.
@@ -1494,6 +1500,9 @@ class ModelConfig:
             raise ValueError(f"model.checkpointing must be a boolean, got {self.checkpointing!r}.")
         if not 0.0 <= self.input_dropout < 1.0:
             raise ValueError(f"model.input_dropout must be in [0, 1), got {self.input_dropout}.")
+        if self.featureless_input not in ("embedding", "hgb_linear"):
+            raise ValueError("model.featureless_input must be 'embedding' or 'hgb_linear', got "
+                             f"{self.featureless_input!r}.")
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ModelConfig":
@@ -1505,6 +1514,7 @@ class ModelConfig:
             d_r=int(raw.get("d_r", 16)),
             encoder_dropout=float(raw.get("encoder_dropout", 0.1)),
             input_dropout=float(raw.get("input_dropout", 0.0)),
+            featureless_input=str(raw.get("featureless_input", "embedding")),
             edge_mlp_hidden_dim=int(raw.get("edge_mlp_hidden_dim", 128)),
             face_mlp_hidden_dim=int(raw.get("face_mlp_hidden_dim", 128)),
             classifier_hidden_dim=int(raw.get("classifier_hidden_dim", 128)),

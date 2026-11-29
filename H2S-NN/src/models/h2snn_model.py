@@ -421,10 +421,15 @@ class H2SNN(nn.Module):
 
         self.node_encoder: TypeSpecificNodeEncoder | None = None
         self.identity_embedding: nn.Embedding | None = None
+        # Card B (B3, `model.featureless_input: hgb_linear`): per-type bias of the one-hot Linear;
+        # None at the default ("embedding"), which builds and draws nothing new.
+        self.identity_type_bias: nn.Parameter | None = None
         if dims.in_channels == 0:
             if dims.num_nodes is None:
                 raise ValueError("ModelDims.num_nodes is required when in_channels == 0.")
             self.identity_embedding = nn.Embedding(dims.num_nodes, d)
+            if model_config.featureless_input == "hgb_linear":  # win-plan card B (B3)
+                self._init_hgb_linear_input(dims, d)
         else:
             self.node_encoder = TypeSpecificNodeEncoder(
                 input_dim=dims.in_channels,
@@ -649,6 +654,22 @@ class H2SNN(nn.Module):
         return scalars
 
     # ------------------------------------------------------------------ inputs
+    def _init_hgb_linear_input(self, dims: "ModelDims", d: int) -> None:
+        """Card B (B3): HGB GCN's input path for featureless types, `onehot(v) @ W_t^T + b_t` with
+        `W_t` [d, n_t] at `xavier_normal_(gain=1.414)` (HGB `fc_list`, `TypeProjectedInput`) and `b_t`
+        at nn.Linear's default `U(-1/sqrt(n_t), 1/sqrt(n_t))`. The rows of W_t are the embedding rows
+        of type t, so the function is `identity_embedding.weight[v] + identity_type_bias[type(v)]`."""
+        if dims.type_num_nodes is None or dims.type_offsets is None:
+            raise ValueError("featureless_input 'hgb_linear' needs per-type node counts and offsets.")
+        bias = torch.empty(len(dims.type_num_nodes), d)
+        with torch.no_grad():
+            for t, (n_t, start) in enumerate(zip(dims.type_num_nodes, dims.type_offsets)):
+                std = 1.414 * math.sqrt(2.0 / float(n_t + d))
+                self.identity_embedding.weight[start:start + n_t].normal_(0.0, std)  # type: ignore[union-attr]
+                bound = 1.0 / math.sqrt(n_t)
+                bias[t].uniform_(-bound, bound)
+        self.identity_type_bias = nn.Parameter(bias)
+
     def encode_nodes(self, x: torch.Tensor, node_type: torch.Tensor,
                      global_node_id: torch.Tensor | None = None) -> torch.Tensor:
         """`h0`. `global_node_id` (Part MB): rows of a batch of scopes -> node ids of the whole
@@ -657,9 +678,11 @@ class H2SNN(nn.Module):
             if global_node_id is None:
                 return self.node_encoder(x, node_type)
             return self.node_encoder(x, node_type, global_node_id)
-        if global_node_id is None:
-            return self.identity_embedding.weight  # type: ignore[union-attr]
-        return self.identity_embedding.weight[global_node_id]  # type: ignore[union-attr]
+        rows = (self.identity_embedding.weight if global_node_id is None  # type: ignore[union-attr]
+                else self.identity_embedding.weight[global_node_id])  # type: ignore[union-attr]
+        if self.identity_type_bias is not None:  # card B (B3); absent at the default
+            rows = rows + self.identity_type_bias[node_type]
+        return rows
 
     def geometry_inputs(self, h0: torch.Tensor, edge_index: torch.Tensor,
                         edge_type: torch.Tensor) -> torch.Tensor:
