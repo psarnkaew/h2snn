@@ -150,6 +150,12 @@ GRAPH_POOLINGS: tuple[str, ...] = ("mean", "max", "add", "attention")
 # (same WISP draw, maps, anchor, head). Comparison rows; "full" is the model; never tuned.
 V3B_ARMS: tuple[str, ...] = ("full", "covering_only", "hub_A", "closure_only", "no_path_cells",
                              "instance_features", "free_cell_maps")
+# Win-plan card G (multi-scale readout, wp-g): what the task head reads. "x_star" (default) = x* (spec
+# 1.25 Z3, unchanged); G1 "concat" = [x*, h0] (the ego_head widths) and "attention" = per-node semantic
+# attention over {x*, h0}; G2 "residual" = alpha_t h0 + (1 - alpha_t) x*, alpha_t = sigmoid(s_t) per node
+# type (s_t = 0 at init); G3 "relation_attention" = h0 + K sum_k a_{k,v} c_k with c_k the exact
+# per-relation / per-cell-length contribution to x* (x* = h0 + sum_k c_k; a uniform = x*). Arm full only.
+READOUT_MODES: tuple[str, ...] = ("x_star", "concat", "attention", "residual", "relation_attention")
 # Card §3: the solver tolerance, its schedule, T_max and tau's initialisation are fixed, never in a
 # search space; the propagation and the arm are comparison switches.
 NEVER_TUNED_V3B_KEYS: tuple[str, ...] = ("propagation", "arm", "tau_init", "solver_tolerance",
@@ -1438,8 +1444,13 @@ class ModelConfig:
     # log_weight_range_stop raise (StopConditionError), as T_max does. Fixed, never tuned.
     tau_stop: float = 50.0
     log_weight_range_stop: float = 30.0
+    # Win-plan card G: the head's input (READOUT_MODES); "x_star" = the model (bit-identical).
+    readout_mode: str = "x_star"
 
     def __post_init__(self) -> None:
+        if self.readout_mode not in READOUT_MODES:
+            raise ValueError(f"model.readout_mode must be one of {READOUT_MODES}, got "
+                             f"{self.readout_mode!r}.")
         if self.graph_pooling not in GRAPH_POOLINGS:
             raise ValueError(
                 f"model.graph_pooling must be one of {GRAPH_POOLINGS}, got {self.graph_pooling!r}.")
@@ -1530,6 +1541,7 @@ class ModelConfig:
             solver_max_iterations=raw.get("solver_max_iterations", 100),
             tau_stop=float(raw.get("tau_stop", 50.0)),
             log_weight_range_stop=float(raw.get("log_weight_range_stop", 30.0)),
+            readout_mode=str(raw.get("readout_mode", "x_star")),
         )
 
 

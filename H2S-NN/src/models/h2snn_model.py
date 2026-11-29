@@ -220,6 +220,20 @@ class H2SNNOutput(NamedTuple):
     max_edge_scale: torch.Tensor | None
 
 
+class ReadoutAttention(nn.Module):
+    """Win-plan card G: per-node semantic attention (HAN-type scoring `q^T tanh(W z + b)`) over K
+    candidate vectors `z_k` of each node; returns the softmax weights `[K, N]` (shared scorer, so K may
+    change between forwards)."""
+
+    def __init__(self, d: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.score = nn.Sequential(nn.Linear(d, hidden_dim), nn.Tanh(),
+                                   nn.Linear(hidden_dim, 1, bias=False))
+
+    def forward(self, candidates: torch.Tensor) -> torch.Tensor:  # [K, N, d] -> [K, N]
+        return torch.softmax(self.score(candidates).squeeze(-1), dim=0)
+
+
 class PathEncoder(nn.Module):
     """Positional `concat` encoder over the ordered `h0` of a path and its hop tokens (the schema's
     relation embeddings, or per-cell action embeddings under WISP): one `Linear + GELU` per path
@@ -506,7 +520,13 @@ class H2SNN(nn.Module):
         # under the arm ego_head, the 1.24 readout); the v3-B arm `instance_features` adds the anchor's
         # cell feature sum_f beta_f mean_v T_{v,f} h_v (C14).
         self.ego_head = ablation.ego_head
-        representation_dim = d if self.h0_only else (2 * d if self.ego_head else d)
+        # Win-plan card G: the readout mode (x_star = the model); "concat" has the ego_head widths.
+        self.readout_mode = model_config.readout_mode
+        if self.readout_mode != "x_star" and (not anchored or self.ego_head or self.arm != "full"):
+            raise ValueError(f"model.readout_mode {self.readout_mode!r} (card G) needs the anchored "
+                             "full model: not with h0_only_readout, ego_head or another arm.")
+        representation_dim = d if self.h0_only else (
+            2 * d if (self.ego_head or self.readout_mode == "concat") else d)
         if anchored and self.arm == "instance_features":
             representation_dim += d
         self.readout: nn.Sequential | None = None
@@ -560,6 +580,78 @@ class H2SNN(nn.Module):
                     max_positions=max(dims.face_lengths, default=1),
                     orthogonal_map=model_config.orthogonal_map,
                 )
+        # Win-plan card G (created after every other parameter, none at the default x_star).
+        self.readout_attention: ReadoutAttention | None = None
+        self.readout_alpha_logit: nn.Parameter | None = None
+        if self.readout_mode in ("attention", "relation_attention"):
+            self.readout_attention = ReadoutAttention(d, model_config.classifier_hidden_dim)
+        elif self.readout_mode == "residual":
+            self.readout_alpha_logit = nn.Parameter(torch.zeros(dims.num_node_types))
+
+    def readout_alpha(self) -> torch.Tensor | None:
+        """Card G2: `alpha_t = sigmoid(s_t)` per node type (None unless readout_mode residual)."""
+        if self.readout_alpha_logit is None:
+            return None
+        return torch.sigmoid(self.readout_alpha_logit)
+
+    def _readout_input(self, h0: torch.Tensor, x_star: torch.Tensor, node_type: torch.Tensor | None,
+                       contributions: list[torch.Tensor]) -> torch.Tensor:
+        """Card G: the head input under a non-default readout mode."""
+        mode = self.readout_mode
+        if mode == "concat":
+            return torch.cat([x_star, h0], dim=-1)
+        if mode == "attention":
+            stack = torch.stack([x_star, h0])                          # [2, N, d]
+            return (self.readout_attention(stack).unsqueeze(-1) * stack).sum(0)
+        if mode == "residual":
+            if node_type is None:
+                raise ValueError("readout_mode residual needs node_type.")
+            alpha = self.readout_alpha()[node_type].unsqueeze(-1)    # type: ignore[index]
+            return alpha * h0 + (1.0 - alpha) * x_star
+        stack = torch.stack(contributions)                             # [K, N, d]
+        weights = self.readout_attention(stack).unsqueeze(-1)          # uniform 1/K -> x*
+        return h0 + float(len(contributions)) * (weights * stack).sum(0)
+
+    def _contributions(self, operator: EliminatedOperator, y_star: torch.Tensor, h0: torch.Tensor,
+                       edge_type: torch.Tensor) -> list[torch.Tensor]:
+        """Card G3: the exact split of x* over the energy terms that touch node rows. The node rows of
+        `(P^T P + tau L_hat) Y* = P^T h0` read `x* = h0 - tau D_v^{-1/2} (D_v x~ - O_x)` with
+        `x~ = D_v^{-1/2} x*`; `D_v` and `O_x` are sums over the facts of each relation r
+        (`a_e (x~_v - F_{v<|e}^T s~_e)`) and over the cells of each length group g
+        (`beta_f (x~_v - T_{v,f}^T z~_f)`), so `c_k = -tau D_v^{-1/2} (D_v^k x~ - O_x^k)` and
+        `x* = h0 + sum_k c_k` (up to the PCG tolerance). Empty relations are skipped."""
+        op = operator.operator
+        num_nodes = op.num_nodes
+        x, _, z = operator.layout.split(y_star)
+        s = operator.fact_states(y_star)
+        inv_v, inv_e, inv_f = op.inverse_sqrt_degree()
+        x_t = inv_v.unsqueeze(-1) * x
+        s_t = inv_e.unsqueeze(-1) * s
+        z_t = inv_f.unsqueeze(-1) * z
+        tau = self.tau()
+        weighted = op.a.unsqueeze(-1) * s_t
+        pulled_src = op.maps.src.apply_orthogonal_T(weighted)
+        pulled_tgt = op.maps.tgt.apply_orthogonal_T(weighted)
+        terms: list[torch.Tensor] = []
+        for r in range(self.relation_embedding.num_embeddings):
+            mask = edge_type == r
+            if not bool(mask.any()):
+                continue
+            a_r, src, tgt = op.a[mask], op.src_idx[mask], op.tgt_idx[mask]
+            d_r = h0.new_zeros(num_nodes).index_add(0, src, a_r).index_add(0, tgt, a_r)
+            o_r = (h0.new_zeros((num_nodes, h0.size(-1))).index_add(0, src, pulled_src[mask])
+                   .index_add(0, tgt, pulled_tgt[mask]))
+            terms.append(d_r.unsqueeze(-1) * x_t - o_r)
+        if op.node_cell:
+            for g, rows in zip(op.groups, op._cell_slices()):
+                nodes = g.face_node_index.reshape(-1)
+                d_g = h0.new_zeros(num_nodes).index_add(
+                    0, nodes, g.beta.unsqueeze(1).expand(-1, g.length + 1).reshape(-1))
+                pulled = g.transport.adjoint_prefix(g.beta.unsqueeze(-1) * z_t[rows])
+                o_g = h0.new_zeros((num_nodes, h0.size(-1))).index_add(
+                    0, nodes, pulled.reshape(-1, pulled.size(-1)))
+                terms.append(d_g.unsqueeze(-1) * x_t - o_g)
+        return [-tau * inv_v.unsqueeze(-1) * term for term in terms]
 
     def _knockout(self, face_groups, scope_index, groups, betas, weights, latents, global_node_id):
         """F3 face knockout at evaluation (card 5 U2): every cell with a node in `knockout_nodes`
@@ -646,6 +738,8 @@ class H2SNN(nn.Module):
             scalars.append(self.path_gate.bias)
         if self.path_log_weight is not None:
             scalars.append(self.path_log_weight)
+        if self.readout_alpha_logit is not None:  # card G2: s_t per node type (no weight decay)
+            scalars.append(self.readout_alpha_logit)
         return scalars
 
     # ------------------------------------------------------------------ inputs
@@ -742,7 +836,7 @@ class H2SNN(nn.Module):
         if self.h0_only:
             return EncodedState(h0=h0, x_star=h0, representation=h0, operator=None)
         return self._encode_anchored(h0, edge_index, edge_type, face_groups, num_nodes, epoch,
-                                     scope_index, global_node_id)
+                                     scope_index, global_node_id, node_type)
 
     # ------------------------------------------------------------------ v3-B anchored solve
     def _cell_weights(self, h0: torch.Tensor, geometry: torch.Tensor,
@@ -782,7 +876,8 @@ class H2SNN(nn.Module):
                          edge_type: torch.Tensor, face_groups: tuple[FaceGroup, ...],
                          num_nodes: int, epoch: int,
                          scope_index: ScopeIndex | None = None,
-                         global_node_id: torch.Tensor | None = None) -> EncodedState:
+                         global_node_id: torch.Tensor | None = None,
+                         node_type: torch.Tensor | None = None) -> EncodedState:
         """`Y* = argmin 1/2||x - h0||^2 + tau/2 Y^T L_hat Y` on the three-level energy (R13):
         geometry once from `h0`, cell weights from g, then `AnchoredSolve` on the eliminated
         operator (fact states only on `E_shared`; `hub_A`: none). Arms: see `model.arm`."""
@@ -927,8 +1022,13 @@ class H2SNN(nn.Module):
         }
         state = AnchoredState(maps=maps, path_weights=tuple(weights), tau=tau, stats=stats,
                               layout_rows=(num_nodes, num_states, complex_.num_cells))
-        return EncodedState(h0=h0, x_star=x_star, representation=torch.cat(parts, dim=-1),
-                            operator=state)
+        if self.readout_mode == "x_star":
+            representation = torch.cat(parts, dim=-1)
+        else:  # card G
+            contributions = (self._contributions(build(*params), y_star, h0, edge_type)
+                             if self.readout_mode == "relation_attention" else [])
+            representation = self._readout_input(h0, x_star, node_type, contributions)
+        return EncodedState(h0=h0, x_star=x_star, representation=representation, operator=state)
 
     # ------------------------------------------------------------------ node classification
     def forward(self, data: PreparedH2SData, epoch: int = -1) -> H2SNNOutput:
