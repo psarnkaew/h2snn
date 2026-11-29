@@ -1393,6 +1393,14 @@ class ModelConfig:
     # per type, rows at Xavier-normal init (gain 1.414, fan_in n_t, fan_out d) plus a per-type bias at
     # nn.Linear's default init, h0 = row + bias of the node's type.
     featureless_input: str = "embedding"
+    # Card B search knobs, all-featureless graphs only (off = bit-identical): a multiplier on the
+    # init std of the per-node rows (hgb_linear / type_encoder), a LayerNorm on h0, and dropout on h0
+    # (the live counterpart of encoder_dropout, which only TypeSpecificNodeEncoder reads).
+    # "type_encoder" = the TypeSpecificNodeEncoder that featureless types of ACM/DBLP/IMDB get
+    # (Embedding + LayerNorm + type embedding + GELU + encoder_dropout).
+    featureless_init_scale: float = 1.0
+    featureless_layernorm: bool = False
+    featureless_dropout: float = 0.0
     # Hidden width of the node->edge map MLPs (and of the free-map ablation's MLP).
     edge_mlp_hidden_dim: int = 128
     # Hidden width of the positional path encoder that feeds the path gate w_f.
@@ -1500,9 +1508,13 @@ class ModelConfig:
             raise ValueError(f"model.checkpointing must be a boolean, got {self.checkpointing!r}.")
         if not 0.0 <= self.input_dropout < 1.0:
             raise ValueError(f"model.input_dropout must be in [0, 1), got {self.input_dropout}.")
-        if self.featureless_input not in ("embedding", "hgb_linear"):
-            raise ValueError("model.featureless_input must be 'embedding' or 'hgb_linear', got "
-                             f"{self.featureless_input!r}.")
+        if self.featureless_input not in ("embedding", "hgb_linear", "type_encoder"):
+            raise ValueError("model.featureless_input must be 'embedding', 'hgb_linear' or "
+                             f"'type_encoder', got {self.featureless_input!r}.")
+        if not self.featureless_init_scale > 0.0:
+            raise ValueError(f"model.featureless_init_scale must be positive, got {self.featureless_init_scale}.")
+        if not 0.0 <= self.featureless_dropout < 1.0:
+            raise ValueError(f"model.featureless_dropout must be in [0, 1), got {self.featureless_dropout}.")
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ModelConfig":
@@ -1515,6 +1527,9 @@ class ModelConfig:
             encoder_dropout=float(raw.get("encoder_dropout", 0.1)),
             input_dropout=float(raw.get("input_dropout", 0.0)),
             featureless_input=str(raw.get("featureless_input", "embedding")),
+            featureless_init_scale=float(raw.get("featureless_init_scale", 1.0)),
+            featureless_layernorm=bool(raw.get("featureless_layernorm", False)),
+            featureless_dropout=float(raw.get("featureless_dropout", 0.0)),
             edge_mlp_hidden_dim=int(raw.get("edge_mlp_hidden_dim", 128)),
             face_mlp_hidden_dim=int(raw.get("face_mlp_hidden_dim", 128)),
             classifier_hidden_dim=int(raw.get("classifier_hidden_dim", 128)),

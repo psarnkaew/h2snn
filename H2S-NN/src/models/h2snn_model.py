@@ -424,12 +424,26 @@ class H2SNN(nn.Module):
         # Card B (B3, `model.featureless_input: hgb_linear`): per-type bias of the one-hot Linear;
         # None at the default ("embedding"), which builds and draws nothing new.
         self.identity_type_bias: nn.Parameter | None = None
-        if dims.in_channels == 0:
+        self.featureless_post: nn.Module | None = None  # card B: LayerNorm / dropout on h0
+        if dims.in_channels == 0 and model_config.featureless_input == "type_encoder":  # card B
+            self.node_encoder = TypeSpecificNodeEncoder(
+                input_dim=0, hidden_dim=d, num_node_types=dims.num_node_types,
+                dropout=model_config.encoder_dropout, type_input_dims=dims.type_input_dims,
+                type_num_nodes=dims.type_num_nodes, type_offsets=dims.type_offsets)
+            if model_config.featureless_init_scale != 1.0:
+                with torch.no_grad():
+                    for emb in self.node_encoder.identity_embeddings:
+                        if isinstance(emb, nn.Sequential):
+                            emb[0].weight.mul_(model_config.featureless_init_scale)
+        elif dims.in_channels == 0:
             if dims.num_nodes is None:
                 raise ValueError("ModelDims.num_nodes is required when in_channels == 0.")
             self.identity_embedding = nn.Embedding(dims.num_nodes, d)
             if model_config.featureless_input == "hgb_linear":  # win-plan card B (B3)
                 self._init_hgb_linear_input(dims, d)
+            if model_config.featureless_init_scale != 1.0:
+                with torch.no_grad():
+                    self.identity_embedding.weight.mul_(model_config.featureless_init_scale)
         else:
             self.node_encoder = TypeSpecificNodeEncoder(
                 input_dim=dims.in_channels,
@@ -441,6 +455,14 @@ class H2SNN(nn.Module):
                 type_offsets=dims.type_offsets,
                 input_dropout=model_config.input_dropout,
             )
+        if dims.in_channels == 0 and (model_config.featureless_layernorm
+                                      or model_config.featureless_dropout > 0.0):  # card B
+            post: list[nn.Module] = []
+            if model_config.featureless_layernorm:
+                post.append(nn.LayerNorm(d))
+            if model_config.featureless_dropout > 0.0:
+                post.append(nn.Dropout(model_config.featureless_dropout))
+            self.featureless_post = nn.Sequential(*post)
         self.relation_embedding = nn.Embedding(dims.num_relations, model_config.d_r)
         # rho(r) = r relations of the data's fact layer (the GC path builder needs them).
         self.self_inverse_relations = tuple(dims.self_inverse_relations)
@@ -676,12 +698,16 @@ class H2SNN(nn.Module):
         graph, for the per-node embeddings of featureless types; None in full batch."""
         if self.node_encoder is not None:
             if global_node_id is None:
-                return self.node_encoder(x, node_type)
-            return self.node_encoder(x, node_type, global_node_id)
+                h0 = self.node_encoder(x, node_type)
+            else:
+                h0 = self.node_encoder(x, node_type, global_node_id)
+            return h0 if self.featureless_post is None else self.featureless_post(h0)
         rows = (self.identity_embedding.weight if global_node_id is None  # type: ignore[union-attr]
                 else self.identity_embedding.weight[global_node_id])  # type: ignore[union-attr]
         if self.identity_type_bias is not None:  # card B (B3); absent at the default
             rows = rows + self.identity_type_bias[node_type]
+        if self.featureless_post is not None:  # card B
+            rows = self.featureless_post(rows)
         return rows
 
     def geometry_inputs(self, h0: torch.Tensor, edge_index: torch.Tensor,
