@@ -262,7 +262,7 @@ def build_dataset(config: TrainConfig) -> PreparedH2SData:
 
     if (config.model.featureless_input in FEATURELESS_FEATURE_MODES
             and raw_x.size(1) == 0):  # win-plan card D: fixed features replace the free rows
-        raw_x, feature_dims, _ = build_featureless_features(
+        raw_x, feature_dims, feature_info = build_featureless_features(
             mode=config.model.featureless_input, hops=config.model.featureless_metapath_hops,
             edge_index=raw_edge_index, edge_type=raw_edge_type, num_relations=len(raw_relation_names),
             node_type=node_type, node_type_names=node_type_names, node_slices=node_slices,
@@ -271,6 +271,8 @@ def build_dataset(config: TrainConfig) -> PreparedH2SData:
             cache_dir=config.model.featureless_feature_cache,
             metapath_base=config.model.featureless_metapath_base,
             cache_key=f"{config.data.dataset_name}|{config.data.acm_val_ratio}|{config.data.acm_split_seed}")
+        print(f"[card D] featureless_input {config.model.featureless_input}: widths {feature_dims}, "
+              f"info {feature_info}", flush=True)
 
     target_val_mask = val_mask[target_indices]
     target_test_mask = test_mask[target_indices]

@@ -19,6 +19,7 @@ replace the free per-node rows: the data then carries real features and the mode
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from pathlib import Path
 
@@ -184,5 +185,7 @@ def build_featureless_features(
     info["target_dim"] = float(feature_dims[target_node_type])
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"x": x, "feature_dims": feature_dims, "info": info}, cache_path)
+        tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+        torch.save({"x": x, "feature_dims": feature_dims, "info": info}, tmp)
+        os.replace(tmp, cache_path)  # atomic: parallel runs may share one cache file
     return x, feature_dims, info
