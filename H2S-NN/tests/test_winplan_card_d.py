@@ -100,5 +100,65 @@ class CardDTest(unittest.TestCase):
         self.assertTrue(torch.allclose(lab, torch.tensor([[0.0, 0.5], [0.5, 0.0]])))
 
 
+def _featured_build(tmp: str, hops: int, hetero=None):
+    from src.configs.config import TrainConfig
+    from src.data.dataset import build_dataset
+
+    raw = _raw(None)
+    raw["data"]["label_input_hops"] = hops
+    cfg = TrainConfig.from_dict({**raw, "output_dir": tmp})
+    with patched_acm_loader(hetero if hetero is not None else acm_like_hetero(seed=9)):
+        return cfg, build_dataset(cfg)
+
+
+class LabelInputTest(unittest.TestCase):
+    def test_off_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, plain = _featured_build(tmp, 0)
+        self.assertIsNone(plain.label_input)
+        self.assertEqual(plain.x.size(1), 6)
+
+    def test_val_test_labels_never_used(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, a = _featured_build(tmp, 2)
+            hetero = acm_like_hetero(seed=9)
+            y = hetero["paper"].y.clone()
+            not_train = ~a.target_train_mask
+            y[not_train] = (y[not_train] + 1) % 3  # change every val/test label
+            hetero["paper"].y = y
+            _, b = _featured_build(tmp, 2, hetero)
+        self.assertGreater(a.x.size(1), 6)
+        self.assertTrue(torch.equal(a.x, b.x))
+
+    def test_own_label_excluded(self) -> None:
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from src.trainers.trainer import Trainer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, data = _featured_build(tmp, 2)
+        li = data.label_input
+        fake = SimpleNamespace(cfg=cfg, _label_generator=None)
+        x_a, mask = Trainer._label_trick_split(fake, data)
+        # j: a training node in this epoch's loss set
+        j = int(torch.nonzero(mask[li.train_local], as_tuple=False)[0])
+        row = int(li.train_local[j])
+        flipped = li.train_y.clone()
+        flipped[j] = flipped[j].roll(1)
+        li2 = type(li)(li.factors, li.diagonals, li.train_local, flipped, li.n_target, li.target_start,
+                       li.col_offset)
+        # (1) evaluation columns: node j's own row does not depend on its own label
+        self.assertTrue(torch.allclose(li.columns()[row], li2.columns()[row]))
+        # (2) label trick: a loss node's label appears nowhere in that epoch's training input
+        fake._label_generator = None
+        x_b, mask_b = Trainer._label_trick_split(fake, replace(data, label_input=li2))
+        self.assertTrue(torch.equal(mask, mask_b))
+        self.assertTrue(torch.equal(x_a.x, x_b.x))
+        self.assertFalse(torch.allclose(li.columns(), li2.columns()))  # it does enter at evaluation
+        self.assertGreater(int(mask.sum()), 0)
+        self.assertFalse(bool((mask & ~data.target_train_mask).any()))
+
+
 if __name__ == "__main__":
     unittest.main()

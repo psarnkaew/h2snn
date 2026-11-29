@@ -106,6 +106,8 @@ class PreparedH2SData:
     # Part MB (MB3): for a batch of scopes, the scope of every node, fact and cell (per-scope
     # PCG); None = one system (full batch).
     scope_index: ScopeIndex | None = None
+    # Win-plan card D (`data.label_input_hops`): the training-label input (`LabelInput`); None = off.
+    label_input: object | None = None
 
     @property
     def num_nodes(self) -> int:
@@ -144,4 +146,5 @@ class PreparedH2SData:
             global_node_id=(None if self.global_node_id is None
                             else self.global_node_id.to(device)),
             scope_index=None if self.scope_index is None else self.scope_index.to(device),
+            label_input=None if self.label_input is None else self.label_input.to(device),
         )

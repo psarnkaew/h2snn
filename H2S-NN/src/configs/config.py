@@ -858,6 +858,16 @@ class DataConfig:
     # unchanged behaviour); "row" = PyG NormalizeFeatures per node type before stacking (what
     # HetSheaf applies). Node classification only; never tuned (`reject_never_tuned_settings`).
     feature_normalization: str = "none"
+    # Win-plan card D (author decision 2026-11-29): labels as an additional input. 0 (default) = off.
+    # 1 / 2 = for every node-type meta-path of <= hops hops from the target type back to it, the
+    # one-hot (multi-hot) TRAINING labels propagated by row-normalised adjacency, each node's own
+    # label removed (diagonal of the path operator), concatenated to the target's raw features.
+    # Val/test labels never enter. Node classification only.
+    label_input_hops: int = 0
+    # Label trick for the input above: each training epoch this fraction of the training targets
+    # is the loss set (labels withheld from the input), the rest feed the input. Evaluation reads
+    # all training labels.
+    label_input_loss_fraction: float = 0.5
 
     # --- all tasks: fact layer (plan §9.1) ---
     # "tied": one oriented 1-cell per fact, rho from exact edge-set equality (the model).
@@ -990,6 +1000,8 @@ class DataConfig:
                 raw.get("compute_relation_diagnostics", False)
             ),
             feature_normalization=str(raw.get("feature_normalization", "none")),
+            label_input_hops=int(raw.get("label_input_hops", 0)),
+            label_input_loss_fraction=float(raw.get("label_input_loss_fraction", 0.5)),
             fact_layer=str(raw.get("fact_layer", "tied")),
             path_sampler=str(raw.get("path_sampler", "walk")),
             resample_paths=raw.get("resample_paths", True),
@@ -1139,6 +1151,10 @@ class DataConfig:
             if self.path_sampler != "walk":
                 raise ValueError("data.path_sampler selects the schema sampler's variant; it must stay "
                                  "'walk' under path_source: wisp.")
+        if self.label_input_hops not in (0, 1, 2):
+            raise ValueError(f"data.label_input_hops must be 0, 1 or 2, got {self.label_input_hops}.")
+        if self.label_input_hops and task_type != "node_classification":
+            raise ValueError("data.label_input_hops is implemented for node classification only.")
         if self.feature_normalization not in FEATURE_NORMALIZATIONS:
             raise ValueError(
                 f"data.feature_normalization must be one of {FEATURE_NORMALIZATIONS}, "
@@ -1148,6 +1164,11 @@ class DataConfig:
         mode = self.training_mode or mode_default
         if mode not in TRAINING_MODES:
             raise ValueError(f"data.training_mode must be one of {TRAINING_MODES}, got {mode!r}.")
+        if self.label_input_hops and mode != "full_batch":
+            raise ValueError("data.label_input_hops is implemented for the full-batch trainer only.")
+        if not 0.0 < self.label_input_loss_fraction < 1.0:
+            raise ValueError("data.label_input_loss_fraction must be in (0, 1), got "
+                             f"{self.label_input_loss_fraction}.")
         if mode != mode_default and not (
                 mode == "minibatch" and task_type == "node_classification"
                 and dataset_name in MINIBATCH_ANALYSIS_DATASETS):

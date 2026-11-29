@@ -189,3 +189,84 @@ def build_featureless_features(
         torch.save({"x": x, "feature_dims": feature_dims, "info": info}, tmp)
         os.replace(tmp, cache_path)  # atomic: parallel runs may share one cache file
     return x, feature_dims, info
+
+
+
+def _to_torch_csr(m: sp.csr_matrix) -> torch.Tensor:
+    m = m.tocsr()
+    return torch.sparse_csr_tensor(torch.from_numpy(m.indptr.astype(np.int64)),
+                                   torch.from_numpy(m.indices.astype(np.int64)),
+                                   torch.from_numpy(m.data.astype(np.float32)), size=m.shape)
+
+
+class LabelInput:
+    """`data.label_input_hops` (card D, author decision 2026-11-29). For the k node-type meta-paths of
+    <= hops hops that start and end at the target type: `columns(mask)` = [n_target, k * C], the
+    one-hot (multi-hot) labels of the training targets selected by `mask` propagated along each
+    path (row-normalised type adjacency, product of the hop operators), each node's own label
+    removed (the path operator's diagonal subtracted). Only training labels are ever stored
+    (`train_local`, `train_y`); val/test labels are never read.
+
+    Label trick (training forwards): each epoch the training targets are split at random into an
+    input part, whose labels feed `columns`, and a loss part (fraction `loss_fraction`), on which
+    the loss is taken. A node in the loss carries no label of its own anywhere in the input, so
+    the diffusion cannot carry it back. Evaluation forwards read all training labels."""
+
+    def __init__(self, factors, diagonals, train_local, train_y, n_target, target_start, col_offset):
+        self.factors = factors  # tuple per path of tuple of CSR operators (applied right to left)
+        self.diagonals = diagonals  # tuple per path of [n_target] tensors
+        self.train_local = train_local  # [n_train] local target rows of the training targets
+        self.train_y = train_y  # [n_train, C] float one-hot / multi-hot
+        self.n_target = n_target
+        self.target_start = target_start
+        self.col_offset = col_offset
+        self.num_columns = len(factors) * int(train_y.size(1))
+
+    def to(self, device) -> "LabelInput":
+        return LabelInput(tuple(tuple(f.to(device) for f in fs) for fs in self.factors),
+                          tuple(d.to(device) for d in self.diagonals), self.train_local.to(device),
+                          self.train_y.to(device), self.n_target, self.target_start, self.col_offset)
+
+    def columns(self, input_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """`input_mask` [n_train] bool: which training labels enter (None = all)."""
+        y_train = self.train_y if input_mask is None else self.train_y * input_mask[:, None].to(self.train_y)
+        y = self.train_y.new_zeros(self.n_target, self.train_y.size(1))
+        y[self.train_local] = y_train
+        blocks = []
+        for fs, diag in zip(self.factors, self.diagonals):
+            out = y
+            for f in reversed(fs):
+                out = f @ out
+            blocks.append(out - diag[:, None] * y)
+        return torch.cat(blocks, dim=1)
+
+    def write(self, x: torch.Tensor, input_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """A copy of `x` whose target label columns hold `columns(input_mask)`."""
+        x = x.clone()
+        s = self.target_start
+        x[s:s + self.n_target, self.col_offset:self.col_offset + self.num_columns] = (
+            self.columns(input_mask).to(x.dtype))
+        return x
+
+
+def build_label_input(
+    edge_index: torch.Tensor, node_slices: dict[str, tuple[int, int]], node_type_names: tuple[str, ...],
+    target_node_type: str, hops: int, target_indices: torch.Tensor, target_y: torch.Tensor,
+    target_train_mask: torch.Tensor, num_classes: int, col_offset: int,
+) -> LabelInput:
+    t_start = node_slices[target_node_type][0]
+    n_t = node_slices[target_node_type][1] - t_start
+    tid = node_type_names.index(target_node_type)
+    ops = _type_operators(edge_index, node_slices, node_type_names)
+    seqs = [q for q in metapath_sequences(ops, tid, hops) if q[-1] == tid]
+    if not seqs:
+        raise ValueError(f"no meta-path of <= {hops} hops returns to {target_node_type!r}.")
+    factors = tuple(tuple(_to_torch_csr(ops[(a, b)]) for a, b in zip(q[:-1], q[1:])) for q in seqs)
+    diagonals = tuple(torch.from_numpy(np.asarray(_path_diagonal(ops, q), dtype=np.float32)) for q in seqs)
+    train_local = (target_indices - t_start)[target_train_mask]
+    train_y = target_y[target_train_mask]
+    if train_y.dim() == 2:
+        train_y = train_y.float()
+    else:
+        train_y = torch.nn.functional.one_hot(train_y.long(), num_classes).float()
+    return LabelInput(factors, diagonals, train_local, train_y, n_t, t_start, col_offset)

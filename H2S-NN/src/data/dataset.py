@@ -225,6 +225,30 @@ def build_node_classification_paths(
     )
 
 
+def _append_label_input(config, raw_x, feature_dims, edge_index, node_slices, node_type_names,
+                        target_indices, target_y, target_train_mask, num_classes):
+    """Card D `data.label_input_hops`: the propagated training labels become extra columns of the
+    target type's features, right after its own [0, d_t) prefix; other types are unchanged. `x`
+    holds the evaluation columns (all training labels); the trainer rewrites them per training
+    epoch (label trick, `LabelInput`)."""
+    from src.data.featureless_features import build_label_input
+
+    target = config.data.target_node_type
+    d_t = int(feature_dims[target])
+    label_input = build_label_input(
+        edge_index, node_slices, node_type_names, target, config.data.label_input_hops,
+        target_indices, target_y, target_train_mask, num_classes, col_offset=d_t)
+    width = max(raw_x.size(1), d_t + label_input.num_columns)
+    x = torch.zeros(raw_x.size(0), width, dtype=raw_x.dtype)
+    x[:, :raw_x.size(1)] = raw_x
+    x = label_input.write(x)
+    feature_dims = dict(feature_dims)
+    feature_dims[target] = d_t + label_input.num_columns
+    print(f"[card D] label_input_hops {config.data.label_input_hops}: {len(label_input.factors)} meta-paths, "
+          f"target width {d_t} -> {feature_dims[target]}", flush=True)
+    return x, feature_dims, label_input
+
+
 def build_dataset(config: TrainConfig) -> PreparedH2SData:
     data = _load_hetero_data(config)
     if config.data.feature_normalization == "row":
@@ -273,6 +297,12 @@ def build_dataset(config: TrainConfig) -> PreparedH2SData:
             cache_key=f"{config.data.dataset_name}|{config.data.acm_val_ratio}|{config.data.acm_split_seed}")
         print(f"[card D] featureless_input {config.model.featureless_input}: widths {feature_dims}, "
               f"info {feature_info}", flush=True)
+
+    label_input = None
+    if config.data.label_input_hops > 0:  # card D: training labels as an extra target input
+        raw_x, feature_dims, label_input = _append_label_input(
+            config, raw_x, feature_dims, raw_edge_index, node_slices, node_type_names,
+            target_indices, target_y, target_train_mask, num_classes)
 
     target_val_mask = val_mask[target_indices]
     target_test_mask = test_mask[target_indices]
@@ -340,4 +370,5 @@ def build_dataset(config: TrainConfig) -> PreparedH2SData:
         face_groups=face_groups,
         metrics=metrics,
         fact_layer=fact_layer,
+        label_input=label_input,
     )

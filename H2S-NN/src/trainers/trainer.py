@@ -265,8 +265,11 @@ class Trainer:
     def _train_epoch(self, data: PreparedH2SData, epoch: int) -> dict[str, float]:
         self.model.train()
         self.optimizer.zero_grad()
+        loss_mask = data.target_train_mask
+        if data.label_input is not None:  # card D: label trick (input / loss split of the training set)
+            data, loss_mask = self._label_trick_split(data)
         output = self.model(data, epoch=epoch)
-        loss, metrics = self._compute_metrics(output, data, data.target_train_mask, epoch)
+        loss, metrics = self._compute_metrics(output, data, loss_mask, epoch)
         check_finite_loss(loss, epoch)  # spec v1.16 K5: a non-finite loss fails the run
         loss.backward()
         if self.cfg.optim.grad_clip > 0:  # spec v1.15 §6: no clipping by default
@@ -280,6 +283,23 @@ class Trainer:
         # diagnostics were removed by the legacy-removal card).
         metrics.update(self.model.diffusion_scalars())  # type: ignore[operator]
         return metrics
+
+    def _label_trick_split(self, data: PreparedH2SData) -> tuple[PreparedH2SData, torch.Tensor]:
+        """Card D (`data.label_input_hops`): a random `label_input_loss_fraction` of the training
+        targets is this epoch's loss set; only the other training labels feed the label columns, so
+        no node in the loss sees its own label (directly or through the diffusion). Own generator
+        (seed `cfg.seed`), so the global RNG stream is untouched."""
+        li = data.label_input
+        if getattr(self, "_label_generator", None) is None:
+            self._label_generator = torch.Generator().manual_seed(int(self.cfg.seed) + 104729)
+        n_train = int(li.train_local.numel())
+        n_loss = max(1, int(round(self.cfg.data.label_input_loss_fraction * n_train)))
+        perm = torch.randperm(n_train, generator=self._label_generator).to(li.train_local.device)
+        in_loss = torch.zeros(n_train, dtype=torch.bool, device=li.train_local.device)
+        in_loss[perm[:n_loss]] = True
+        loss_mask = torch.zeros_like(data.target_train_mask)
+        loss_mask[li.train_local[in_loss]] = True
+        return replace(data, x=li.write(data.x, ~in_loss)), loss_mask
 
     # ------------------------------------------------------------------ card 23 C4-C6
     def _update_ema(self) -> None:
