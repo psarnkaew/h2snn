@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 
 import torch
 import torch.nn as nn
@@ -40,7 +41,8 @@ class LinkPredictionTrainer:
         logger: ExperimentLogger,
         checkpointer: Checkpointer,
     ) -> None:
-        reject_full_batch_nc_options(cfg, "LinkPredictionTrainer")  # card 23 C4-C6
+        # card 23 C4-C5 refused; C6 (`checkpoint_smoothing`) implemented here (win-plan card C3)
+        reject_full_batch_nc_options(cfg, "LinkPredictionTrainer", allowed=(("checkpoint_smoothing",),))
         self.model = model
         self.optimizer = optimizer
         self.scheduler = scheduler
@@ -51,6 +53,18 @@ class LinkPredictionTrainer:
         self.device = torch.device(cfg.device)
         self._best_test_metrics: dict[str, float] | None = None
         self._best_epoch: int = -1
+        # Win-plan card C (both off by default, and then this trainer is that of fe25277).
+        # C3: selection and early stopping on the mean of the checkpoint metric over the last w epochs.
+        self.checkpoint_smoothing = int(getattr(cfg, "checkpoint_smoothing", 1))
+        self._recent_scores: deque[float] = deque(maxlen=self.checkpoint_smoothing)
+        # C2: no early stop before `min_epochs` epochs have run.
+        self.min_epochs = int(getattr(cfg, "min_epochs", 0))
+
+    def smoothed_score(self, val_metrics: dict[str, float]) -> float:
+        """C3: the mean of the checkpoint metric over this epoch and the w - 1 before it (fewer at the
+        start), as the NC trainer's card-23 C6."""
+        self._recent_scores.append(float(val_metrics[self.cfg.checkpoint_metric.removeprefix("val_")]))
+        return sum(self._recent_scores) / len(self._recent_scores)
 
     def training_draw(self, data: PreparedLinkPredData, prepared_data: PreparedLinkPredData,
                       epoch: int) -> PreparedLinkPredData:
@@ -111,6 +125,7 @@ class LinkPredictionTrainer:
                 epoch=epoch,
                 metrics=val_metrics,
                 metadata={"test": test_metrics},
+                score=self.smoothed_score(val_metrics) if self.checkpoint_smoothing > 1 else None,
             )
             if is_best:
                 self._best_epoch = epoch
@@ -121,6 +136,8 @@ class LinkPredictionTrainer:
                     **{f"val_{k}": v for k, v in val_metrics.items()},
                     **{f"test_{k}": v for k, v in test_metrics.items()},
                 }
+                if self.checkpoint_smoothing > 1:  # C3: the score that selected the epoch
+                    self._best_test_metrics["val_smoothed_score"] = self.checkpointer.best_score
             else:
                 bad_epochs += 1
 
@@ -145,7 +162,7 @@ class LinkPredictionTrainer:
                     test_metrics["random_mrr"],
                 )
 
-            if bad_epochs >= self.cfg.early_stopping_patience:
+            if bad_epochs >= self.cfg.early_stopping_patience and epoch + 1 >= self.min_epochs:
                 self.logger.info(
                     "Early stopping at epoch %d after %d epochs without validation %s improvement.",
                     epoch,

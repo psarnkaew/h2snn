@@ -67,6 +67,22 @@ def build_optimizer(
     raise ValueError(f"Unsupported optimizer '{cfg.optim.name}'.")
 
 
+#: Win-plan card C5: epochs of linear warmup before the cosine decay of `optim.scheduler: warmup_cosine`.
+WARMUP_COSINE_WARMUP_EPOCHS: int = 20
+
+
+def warmup_cosine_factor(epoch: int, epochs: int, warmup: int = WARMUP_COSINE_WARMUP_EPOCHS) -> float:
+    """The lr multiplier of epoch `epoch` (0-indexed): (epoch + 1) / warmup for the first `warmup` epochs,
+    then 0.5 (1 + cos(pi t)) with t = (epoch - warmup) / (epochs - warmup), 1 at the end of the warmup and 0
+    at `epochs`."""
+    import math
+
+    if epoch < warmup:
+        return (epoch + 1) / warmup
+    t = min(1.0, (epoch - warmup) / max(1, epochs - warmup))
+    return 0.5 * (1.0 + math.cos(math.pi * t))
+
+
 def build_scheduler(
     optimizer: torch.optim.Optimizer,
     cfg: TrainConfig,
@@ -75,6 +91,9 @@ def build_scheduler(
         return None
     if cfg.optim.scheduler == "cosine":
         return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
+    if cfg.optim.scheduler == "warmup_cosine":  # win-plan card C5 (stepped once per epoch)
+        return torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lambda epoch: warmup_cosine_factor(epoch, cfg.epochs))
     if cfg.optim.scheduler == "step":
         return torch.optim.lr_scheduler.StepLR(optimizer, step_size=max(1, cfg.epochs // 4), gamma=0.5)
     if cfg.optim.scheduler == "reduce_on_plateau":
@@ -144,6 +163,8 @@ def build_experiment_components(
         scheduler = build_scheduler(optimizer, cfg)
         if scheduler is not None:  # LinkEpochLoop steps no scheduler (none is the LP default)
             raise ValueError("optim.scheduler is not supported on the large LP tasks (LinkEpochLoop).")
+        if cfg.min_epochs:  # win-plan card C: the transductive LP trainer only
+            raise ValueError("min_epochs is not supported on the large LP tasks (LinkEpochLoop).")
         logger = build_logger(cfg)
         checkpointer = _checkpointer(cfg)
         trainer_large = LargeLinkTrainer(model, optimizer, cfg, logger, checkpointer)

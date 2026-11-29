@@ -1698,6 +1698,9 @@ class TrainConfig:
     # Card 23 C6 (full-batch NC trainer only): epoch e is scored by the mean of the checkpoint
     # metric over epochs max(0, e - w + 1)..e; 1 (default) = the epoch's own value.
     checkpoint_smoothing: int = 1
+    # Win-plan card C (transductive LP trainer only): early stopping may not stop before
+    # `min_epochs` epochs have run (the stop check needs epoch + 1 >= min_epochs); 0 (default) = off.
+    min_epochs: int = 0
     use_wandb: bool = False
     wandb_project: str = "h2snn"
     wandb_entity: str = ""
@@ -1717,6 +1720,11 @@ class TrainConfig:
                 or self.checkpoint_smoothing < 1):
             raise ValueError(
                 f"checkpoint_smoothing must be an integer >= 1, got {self.checkpoint_smoothing!r}.")
+        if isinstance(self.min_epochs, bool) or not isinstance(self.min_epochs, int) or self.min_epochs < 0:
+            raise ValueError(f"min_epochs must be an integer >= 0, got {self.min_epochs!r}.")
+        if self.min_epochs and self.data.task_type != "link_prediction":
+            raise ValueError("min_epochs (win-plan card C) exists in the link-prediction trainer only, "
+                             f"got task_type {self.data.task_type!r}.")
         if self.ablation.fact_maps_identity and self.model.arm not in IDENTITY_MAP_ARMS:
             raise ValueError(
                 f"ablation.fact_maps_identity is defined for model.arm in {IDENTITY_MAP_ARMS} (S2, S0; "
@@ -1763,6 +1771,7 @@ class TrainConfig:
                 else int(raw["epochs"]))),
             # Not cast with int(): 2.9 or `true` must fail validation.
             checkpoint_smoothing=raw.get("checkpoint_smoothing", 1),
+            min_epochs=raw.get("min_epochs", 0),
             use_wandb=bool(raw.get("use_wandb", False)),
             wandb_project=str(raw.get("wandb_project", "h2snn")),
             wandb_entity=str(raw.get("wandb_entity", "")),
@@ -1793,6 +1802,8 @@ REGULARISATION_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("checkpoint_smoothing",), 1),
 )
 FULL_BATCH_NC_ONLY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = REGULARISATION_PACK_KEYS[1:]
+#: Win-plan card C: keys with their off values, dropped at off from the fingerprint view as the pack keys are.
+WINPLAN_C_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = ((("min_epochs",), 0),)
 
 
 def pack_setting(cfg: Any, path: tuple[str, ...]) -> Any:
@@ -1812,10 +1823,13 @@ def regularisation_pack_keys_set(cfg: "TrainConfig") -> tuple[str, ...]:
     return tuple(".".join(path) for path, off in REGULARISATION_PACK_KEYS if pack_setting(cfg, path) != off)
 
 
-def reject_full_batch_nc_options(cfg: "TrainConfig", trainer: str) -> None:
+def reject_full_batch_nc_options(cfg: "TrainConfig", trainer: str,
+                                 allowed: tuple[tuple[str, ...], ...] = ()) -> None:
     """Card 23: C4-C6 (`data.eval_draws`, `optim.ema_decay`, `checkpoint_smoothing`) exist in the full-batch
-    NC trainer only; `trainer` (any other) raises if one of them is set to a value other than off."""
-    on = [".".join(path) for path, off in FULL_BATCH_NC_ONLY_KEYS if pack_setting(cfg, path) != off]
+    NC trainer only; `trainer` (any other) raises if one of them is set to a value other than off.
+    `allowed`: keys `trainer` implements itself (win-plan card C: the LP trainer's `checkpoint_smoothing`)."""
+    on = [".".join(path) for path, off in FULL_BATCH_NC_ONLY_KEYS
+          if path not in allowed and pack_setting(cfg, path) != off]
     if on:
         offs = ", ".join(".".join(path) + f": {off}" for path, off in FULL_BATCH_NC_ONLY_KEYS)
         raise ValueError(f"{', '.join(on)} (card 23 C4-C6) belong to the full-batch node-classification "
@@ -1827,7 +1841,7 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
     values: the view the tuning fingerprints hash, so a configuration without the pack keeps its
     `b0f13fb` fingerprint (existing sweeps resume unchanged). A key set to another value stays."""
     out = dict(payload)
-    for path, off in REGULARISATION_PACK_KEYS:
+    for path, off in REGULARISATION_PACK_KEYS + WINPLAN_C_KEYS:
         *sections, key = path
         parent: Any = out
         for name in sections:
