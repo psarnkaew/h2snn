@@ -1,8 +1,8 @@
 # Win-plan card A report: featureless-type inputs as id lookups + card 25 (NSD/CSNN euler, d ≤ 3)
 
-**Status 2026-11-29 14:50 JST: phase 1.** Code and targeted tests are done. The old-code timing leg (job 19387) and the full suite (job 19395) are still running or queued; see "Pending".
+**Status 2026-11-29 evening: phase 2.** Timing is done: the old and new paths give the same val. The full suite on the final sha (job 19404) and the epoch profile (job 19405) are queued.
 
-- **Branch:** `wp-a`, base `fe25277`. Code head **`d932f14`** (bb5eb89 + a one-line fix found by the suite). vendor/ unchanged; spec, results and v3b untouched.
+- **Branch:** `wp-a`, base `fe25277`. Code head **`03230a8`**: bb5eb89 + d932f14 (`accept_node_ids` takes a bare `ModuleList`) + 03230a8 (a bug fix, see Tests). vendor/ unchanged; spec, results and v3b untouched.
 
 ## Diff (8 files, +174 / −16)
 - `src/baselines/minibatch.py`
@@ -25,7 +25,7 @@
 - **TF32** is off in these paths: `torch.backends.cuda.matmul.allow_tf32 = False` (torch 2.4.1 default). Nothing in `src/` or `scripts/` sets it. `cudnn.allow_tf32 = True` only affects convolutions.
 - **The math is exact, not just close.** With FP32 matmul, `one_hot @ W.T` sums one product `1·w` plus exact zeros, so each output equals `W[:, id]` exactly. The same holds for the weight gradient (one nonzero term per entry; the ids within a type in a batch are unique, so there is no accumulation-order difference). The old one-hot path drew no RNG.
   - Test 1 checks forward and grads with allclose at atol 1e-6 on CPU.
-  - The h-pokec old-vs-new val comparison is in "Measurement" below (pending the old leg).
+  - h-pokec, seed 0, 2 epochs: every val/test metric and the subset monitor of both epochs are **equal to all printed digits**. Max abs difference 0 at the record's float precision.
 - **Card 25 bit-identity:** only `(orth = euler, d ≥ 4)` changes. Those configurations always failed at the vendor's `assert 2 <= self.d <= 3` on the first forward (verified on fe25277: AssertionError). Every other configuration passes the same string to the vendor as before. The only other change is the added `orth_effective` record key.
 
 ## Tests
@@ -35,7 +35,11 @@
   - 1 ERROR: `test_card22_h2gb_failures.FeaturelessTypesTests.test_2_ieee_shape_with_workers`. Its toy model is a bare `ModuleList`, which `accept_node_ids` refused.
   - Fixed in d932f14 (a model that is itself a `ModuleList` is taken as the layer list).
   - Partial log: `logs/suite-19382.partial.out`.
-- Full suite on d932f14: **job 19395** (pending, then about 2 h).
+- Full suite on d932f14 (job 19395): Ran 1034, FAILED (errors=1), the same test.
+  - Cause: a real bug in my change. The one-hot branch's old local `ids = store.n_id` shadowed the new `ids` flag, so on the second featureless type of a batch the flag was a tensor (RuntimeError).
+  - With a one-element tensor it could silently have taken the id path. This only affected the default (`ids=False`) path with two or more featureless types; the `ids=True` callers never reassign the flag.
+  - Fixed in 03230a8: the local is renamed `n_id`, and `ids` is now keyword-only. The test is unchanged.
+- Full suite on 03230a8: **job 19404** (queued).
 
 ## Measurement: GCN NC h-pokec
 Fixed config: lr 1e-3, wd 1e-4, hidden 64, 2 layers, dropout 0.5, B = 256. Seed 0, plan epochs patched to 2 (32 steps/epoch + B1a subset eval each epoch). Lab RTX 2080 Ti, job 19387, script `time_gcn_hpokec.py`.
@@ -43,13 +47,31 @@ Fixed config: lr 1e-3, wd 1e-4, hidden 64, 2 layers, dropout 0.5, B = 256. Seed 
 | code | epoch 0 s (incl. data load) | epoch 1 s | total s (incl. final full val+test eval) | peak GPU MiB | peak RSS MiB | val macro-F1 | test macro-F1 (not for selection) |
 |---|---|---|---|---|---|---|---|
 | new bb5eb89 (ids) | 116.2 | **46.3** | 1663 | 269 | 8736 | 0.509948 | 0.509028 |
-| old fe25277 (one-hot) | pending (job 19387) | | | | | | |
+| old fe25277 (one-hot) | 123.8 | **54.9** | 1968 | 414 | 8731 | 0.509948 | 0.509028 |
 
-- New path: the final whole-split val+test evaluation takes about 1500 s of the 1663 s.
+- The speed-up is only 1.19× per epoch (54.9 → 46.3 s) and 1.54× in peak GPU memory. Host RSS is unchanged.
+- The one-hot block was not the main cost on this cell. At about 46 s/epoch, 500 epochs is about 6.4 h, which matches TSUBAME's 4–9 h per trial.
+- The final whole-split val+test evaluation takes about 1500 s of the new run's 1663 s. See "Profile" for the breakdown.
+
+## Profile (job 19405, queued)
+- Script: `profile_gcn_hpokec.py` on 03230a8. It times separately:
+  - loader-only iteration (train pass 1 with worker start-up, train pass 2, the B1a subset pass, the first 20 full-val batches);
+  - host prep (reduction + inputs);
+  - GPU forward/backward.
+- **Provisional reading from the timing runs** (not yet measured per part):
+  - One epoch is 32 training batches plus 64 subset-eval batches. `eval_loader` uses the training B = 256, not `EVAL_BATCH_TARGETS` = 1024, and the subset is 16,384 targets.
+  - That is 96 sampled batches in 46 s, about 0.48 s per batch.
+  - The final whole-split eval runs at the same rate per batch (about 1500 s).
+  - Peak GPU is only 269 MiB and the one-hot removal saved only 8.6 s/epoch.
+  - So the time is most likely in H2GB's CPU HGT sampler: depth 4 × 15 featureless types, 6 workers on 4 CPUs here.
+- **Fixes in scope?**
+  - More loader workers on TSUBAME (`H2SNN_LOADER_WORKERS`, an existing env option) is an ops setting.
+  - Eval at B = 1024 or a cheaper sampler would change the batches, so it is a protocol change: the model session or the author decides. It is not in this card's code scope.
+  - To be confirmed by 19405.
 
 ## Pending (phase 2)
-- **Job 19387** (old leg, fe25277, started 14:46 JST, limit 20:17 JST). Its RESULT line goes to `logs/19387.log`. Fill the old row and compare val macro-F1 old vs new (expected equal, given the exactness argument).
-- **Job 19395** full suite on d932f14 (log `logs/suite-19395.out`). Expect all OK.
+- **Job 19404**: full suite on 03230a8 (log `logs/suite-19404.out`). Expect Ran 1034, OK.
+- **Job 19405**: epoch profile (log `logs/prof-19405.log`, PROFILE json line). Replace the provisional reading above with the measured split.
 
 ## Recommendation
-Merge `wp-a` into v3b once 19395 is OK and the old-vs-new val agrees. The change only removes the dense one-hot inputs and the card 25 crash configurations. The H-Pokec baseline cells can then restart on the new checkout.
+Merge `wp-a` (code 03230a8) into v3b once 19404 is OK. Old and new give equal val on h-pokec. The change removes the dense one-hot inputs (1.19× per epoch, −35% GPU memory on GCN h-pokec) and the card 25 crash configurations. It does not by itself make the H-Pokec cells fast; see "Profile".
