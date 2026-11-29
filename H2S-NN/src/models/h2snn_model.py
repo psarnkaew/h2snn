@@ -436,6 +436,9 @@ class H2SNN(nn.Module):
                         if isinstance(emb, nn.Sequential):
                             emb[0].weight.mul_(model_config.featureless_init_scale)
         elif dims.in_channels == 0:
+            if model_config.featureless_input.startswith("structural"):  # card D: features expected
+                raise ValueError(f"featureless_input {model_config.featureless_input!r} needs the fixed "
+                                 "features of src/data/featureless_features.py (node classification only).")
             if dims.num_nodes is None:
                 raise ValueError("ModelDims.num_nodes is required when in_channels == 0.")
             self.identity_embedding = nn.Embedding(dims.num_nodes, d)

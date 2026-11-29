@@ -18,6 +18,7 @@ from src.data.preprocessing import (
     deterministic_validation_split,
     enumerate_metapath_faces,
 )
+from src.data.featureless_features import FEATURELESS_FEATURE_MODES, build_featureless_features
 from src.data.structures import FaceGroup, PreparedH2SData
 
 if TYPE_CHECKING:
@@ -233,6 +234,7 @@ def build_dataset(config: TrainConfig) -> PreparedH2SData:
         data = NormalizeFeatures()(data)
     raw_x, node_type, node_type_names, node_slices, feature_dims = stack_node_features(data)
     edge_index, edge_type, relation_names, relation_tuples = flatten_edges(data, node_slices)
+    raw_edge_index, raw_edge_type, raw_relation_names = edge_index, edge_type, relation_names  # card D
     # Fact layer (D7): rho from exact edge-set equality, one 1-cell per fact when tied.
     fact_layer = build_fact_layer(edge_index, edge_type, relation_names, raw_x.size(0),
                                   config.data.fact_layer)
@@ -257,6 +259,18 @@ def build_dataset(config: TrainConfig) -> PreparedH2SData:
         val_ratio=config.data.acm_val_ratio,
         split_seed=config.data.acm_split_seed,
     )
+
+    if (config.model.featureless_input in FEATURELESS_FEATURE_MODES
+            and raw_x.size(1) == 0):  # win-plan card D: fixed features replace the free rows
+        raw_x, feature_dims, _ = build_featureless_features(
+            mode=config.model.featureless_input, hops=config.model.featureless_metapath_hops,
+            edge_index=raw_edge_index, edge_type=raw_edge_type, num_relations=len(raw_relation_names),
+            node_type=node_type, node_type_names=node_type_names, node_slices=node_slices,
+            target_node_type=config.data.target_node_type, target_indices=target_indices,
+            target_y=target_y, target_train_mask=target_train_mask, num_classes=num_classes,
+            cache_dir=config.model.featureless_feature_cache,
+            metapath_base=config.model.featureless_metapath_base,
+            cache_key=f"{config.data.dataset_name}|{config.data.acm_val_ratio}|{config.data.acm_split_seed}")
 
     target_val_mask = val_mask[target_indices]
     target_test_mask = test_mask[target_indices]

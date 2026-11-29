@@ -1401,6 +1401,15 @@ class ModelConfig:
     featureless_init_scale: float = 1.0
     featureless_layernorm: bool = False
     featureless_dropout: float = 0.0
+    # Win-plan card D: `featureless_input` "structural" (D3), "structural_metapath" (D4) and
+    # "structural_metapath_label" (D5) replace the free rows by fixed features
+    # (src/data/featureless_features.py), read by the ordinary TypeSpecificNodeEncoder. Meta-path hops
+    # (D4/D5) and an optional cache dir for the computed features ("" = no cache).
+    featureless_metapath_hops: int = 2
+    featureless_feature_cache: str = ""
+    # What D4/D5 propagate along meta-paths: "full" D3 vector, "compact" (type fractions + log
+    # degree) or "mixed" (full on 1 hop, compact on 2 hops).
+    featureless_metapath_base: str = "full"
     # Hidden width of the node->edge map MLPs (and of the free-map ablation's MLP).
     edge_mlp_hidden_dim: int = 128
     # Hidden width of the positional path encoder that feeds the path gate w_f.
@@ -1508,9 +1517,16 @@ class ModelConfig:
             raise ValueError(f"model.checkpointing must be a boolean, got {self.checkpointing!r}.")
         if not 0.0 <= self.input_dropout < 1.0:
             raise ValueError(f"model.input_dropout must be in [0, 1), got {self.input_dropout}.")
-        if self.featureless_input not in ("embedding", "hgb_linear", "type_encoder"):
-            raise ValueError("model.featureless_input must be 'embedding', 'hgb_linear' or "
-                             f"'type_encoder', got {self.featureless_input!r}.")
+        if self.featureless_input not in ("embedding", "hgb_linear", "type_encoder", "structural",
+                                          "structural_metapath", "structural_metapath_label"):
+            raise ValueError("model.featureless_input must be 'embedding', 'hgb_linear', 'type_encoder', "
+                             "'structural', 'structural_metapath' or 'structural_metapath_label', got "
+                             f"{self.featureless_input!r}.")
+        if self.featureless_metapath_base not in ("full", "compact", "mixed"):
+            raise ValueError("model.featureless_metapath_base must be 'full', 'compact' or 'mixed', got "
+                             f"{self.featureless_metapath_base!r}.")
+        if self.featureless_metapath_hops not in (1, 2):
+            raise ValueError(f"model.featureless_metapath_hops must be 1 or 2, got {self.featureless_metapath_hops}.")
         if not self.featureless_init_scale > 0.0:
             raise ValueError(f"model.featureless_init_scale must be positive, got {self.featureless_init_scale}.")
         if not 0.0 <= self.featureless_dropout < 1.0:
@@ -1530,6 +1546,9 @@ class ModelConfig:
             featureless_init_scale=float(raw.get("featureless_init_scale", 1.0)),
             featureless_layernorm=bool(raw.get("featureless_layernorm", False)),
             featureless_dropout=float(raw.get("featureless_dropout", 0.0)),
+            featureless_metapath_hops=int(raw.get("featureless_metapath_hops", 2)),
+            featureless_feature_cache=str(raw.get("featureless_feature_cache", "")),
+            featureless_metapath_base=str(raw.get("featureless_metapath_base", "full")),
             edge_mlp_hidden_dim=int(raw.get("edge_mlp_hidden_dim", 128)),
             face_mlp_hidden_dim=int(raw.get("face_mlp_hidden_dim", 128)),
             classifier_hidden_dim=int(raw.get("classifier_hidden_dim", 128)),
