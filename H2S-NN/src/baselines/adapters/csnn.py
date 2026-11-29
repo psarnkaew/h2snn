@@ -77,6 +77,14 @@ GNN_TYPES = ("GCN", "SAGE", "GAT", "SGC")
 ORTH_TYPES = ("householder", "cayley", "euler", "matrix_exp")
 
 
+def effective_orth(params: BaselineParams) -> str:
+    """The `orth` the vendor gets (card 25, spec 1.34 AH3): the vendor's Euler branch exists only for d = 2, 3
+    (`vendor/csnn/models/orthogonal.py:74`, an assert at the first forward), so `euler` with d > 3 becomes the vendor default
+    `householder`; every other value passes unchanged. The search space is not changed."""
+    orth = str(params.get("orth", "householder"))
+    return "householder" if orth == "euler" and int(params.get("d", 3)) > 3 else orth
+
+
 def _vendor_args(
     params: BaselineParams,
     *,
@@ -104,7 +112,7 @@ def _vendor_args(
         "batch_norm": bool(params.get("batch_norm", False)),
         "edge_weights": bool(params.get("edge_weights", True)),
         "sheaf_act": str(params.get("sheaf_act", "tanh")),
-        "orth": str(params.get("orth", "householder")),
+        "orth": effective_orth(params),
         "conformal": bool(params.get("conformal", False)),
         "num_heads": int(params.get("num_heads", 1)),
         "linear_emb": bool(params.get("linear_emb", False)),
@@ -231,7 +239,14 @@ class CSNNAdapter:
         # exp/scripts/ covers heterophilic node benchmarks and TUDataset only.
         return load_published_params(NAME, task, dataset)
 
-    def fit_task(
+    def fit_task(self, bundle: NodeBundle, params: BaselineParams, *, task: str, seed: int,
+                 device: torch.device) -> dict[str, float]:
+        """Every path below builds its vendor args through `_vendor_args`; the record states the `orth` it used."""
+        record = self._fit_task(bundle, params, task=task, seed=seed, device=device)
+        record["orth_effective"] = effective_orth(params)
+        return record
+
+    def _fit_task(
         self,
         bundle: NodeBundle,
         params: BaselineParams,

@@ -235,10 +235,12 @@ def homogeneous_embed(encoder: torch.nn.Module, node_types: tuple[str, ...], cou
                       encode: Callable[[torch.nn.Module, list[torch.Tensor], torch.Tensor, int], torch.Tensor],
                       device: torch.device) -> Callable[[Any, bool], torch.Tensor]:
     """`embed` for a homogeneous encoder on HGB's reduction of each batch: the node-type rows of its output."""
-    from src.baselines.minibatch import batch_type_inputs, hgb_homogeneous_batch
+    from src.baselines.minibatch import accept_node_ids, batch_type_inputs, hgb_homogeneous_batch
+
+    accept_node_ids(encoder)
 
     def embed(batch: Any, train: bool) -> torch.Tensor:
-        inputs = [x.to(device) for x in batch_type_inputs(batch, node_types, counts)]
+        inputs = [x.to(device) for x in batch_type_inputs(batch, node_types, counts, ids=True)]
         _, edge_index, offsets = hgb_homogeneous_batch(batch, node_types)
         out = encode(encoder, inputs, edge_index.to(device), sum(x.size(0) for x in inputs))
         start, end = offsets[node_type]

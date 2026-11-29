@@ -648,7 +648,7 @@ class MAGNNAdapter:
         `t–X–t` rule inside the subgraph, seeds = the batch's first rows of the endpoint type (no training mask;
         stated). Sampler: H2GB's hgt sampler with the GCN yaml fan-out of the task's NC dataset (class C rule)."""
         from src.baselines.large_lp_training import LargeLPModel, h2gb_sampler
-        from src.baselines.minibatch import batch_type_inputs, h2gb_input_dims
+        from src.baselines.minibatch import accept_node_ids, batch_type_inputs, h2gb_input_dims
 
         values = params.values if isinstance(getattr(params, "values", None), dict) else dict(params)
         args = run_arguments(dict(values), tuned_budget=None)
@@ -662,6 +662,7 @@ class MAGNNAdapter:
                                                                for p in around],
                                  dims, hidden, hidden, int(args["num_heads"]), int(args["attn_vec_dim"]),
                                  str(args["rnn_type"]), float(args["dropout_rate"]))
+        accept_node_ids(encoder)
 
         def embed(batch: Any, train: bool) -> torch.Tensor:
             graph = TypedGraph.from_hetero(batch)
@@ -677,7 +678,7 @@ class MAGNNAdapter:
                 k = pairs.index(tuple(sorted((a, b))))
                 schema.etypes = [2 * k, 2 * k + 1]
             adjlists, indices = schema_lists(graph, schemas, seeds)
-            inputs = [x.to(device) for x in batch_type_inputs(batch, node_types, counts)]
+            inputs = [x.to(device) for x in batch_type_inputs(batch, node_types, counts, ids=True)]
             g_list, idx_list, mapped = nc_parse(adjlists, indices, seeds, device, samples)
             out, _ = encoder((g_list, inputs, graph.type_mask, idx_list, mapped))
             return out

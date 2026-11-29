@@ -383,7 +383,7 @@ class RGCNAdapter:
     def build_large_lp(self, d: Any, params: BaselineParams, device: torch.device, sampler: Any = None) -> tuple:
         """HGB's LP RGCN encoder on each sampled batch's typed edges (card 1c F7 pattern; H2GB's R-GCN fan-out)."""
         from src.baselines.large_lp_training import LargeLPModel, h2gb_sampler
-        from src.baselines.minibatch import batch_type_inputs, h2gb_input_dims
+        from src.baselines.minibatch import accept_node_ids, batch_type_inputs, h2gb_input_dims
 
         node_types, counts, dims = h2gb_input_dims(d.graph)
         relations = tuple(d.graph.edge_types)
@@ -393,10 +393,11 @@ class RGCNAdapter:
                                 int(params.get("num_layers", LP_DEFAULTS["num_layers"])),
                                 float(params.get("dropout", LP_DEFAULTS["dropout"])))
         regularization = float(params.get("regularization", LP_DEFAULTS["regularization"]))
+        accept_node_ids(encoder)
         cache: dict[str, torch.Tensor] = {}
 
         def embed(batch: Any, train: bool) -> torch.Tensor:
-            inputs = [x.to(device) for x in batch_type_inputs(batch, node_types, counts)]
+            inputs = [x.to(device) for x in batch_type_inputs(batch, node_types, counts, ids=True)]
             offsets, start = {}, 0
             for node_type in node_types:
                 offsets[node_type] = start

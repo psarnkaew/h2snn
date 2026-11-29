@@ -105,6 +105,14 @@ def _emit_logits() -> Iterator[None]:
         F.log_softmax = original  # type: ignore[assignment]
 
 
+def effective_orth(params: BaselineParams) -> str:
+    """The `orth` the vendor gets (card 25, spec 1.34 AH3): the vendor's Euler branch exists only for d = 2, 3
+    (`vendor/neural-sheaf-diffusion/models/orthogonal.py:70`, an assert at the first forward), so `euler` with d > 3 becomes the vendor default
+    `householder`; every other value passes unchanged. The search space is not changed."""
+    orth = str(params.get("orth", "householder"))
+    return "householder" if orth == "euler" and int(params.get("d", 2)) > 3 else orth
+
+
 def _vendor_args(
     params: BaselineParams,
     *,
@@ -139,7 +147,7 @@ def _vendor_args(
         "sheaf_act": str(params.get("sheaf_act", "tanh")),
         # The current H2S-NN rejects matrix_exp, but that constraint is ours, not NSD's;
         # their own default parameterisation stays available here.
-        "orth": str(params.get("orth", "householder")),
+        "orth": effective_orth(params),
         "max_t": float(params.get("max_t", 1.0)),
         "adjoint": False,
     }
@@ -281,7 +289,14 @@ class NSDAdapter:
         # exp/scripts/ covers WebKB and Wikipedia graphs only.
         return load_published_params(NAME, task, dataset)
 
-    def fit_task(
+    def fit_task(self, bundle: NodeBundle, params: BaselineParams, *, task: str, seed: int,
+                 device: torch.device) -> dict[str, float]:
+        """Every path below builds its vendor args through `_vendor_args`; the record states the `orth` it used."""
+        record = self._fit_task(bundle, params, task=task, seed=seed, device=device)
+        record["orth_effective"] = effective_orth(params)
+        return record
+
+    def _fit_task(
         self,
         bundle: NodeBundle,
         params: BaselineParams,

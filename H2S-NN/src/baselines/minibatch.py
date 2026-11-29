@@ -591,15 +591,54 @@ def train_index_minibatch(
 
 
 
-def batch_type_inputs(batch: Any, node_types: tuple[str, ...], num_nodes: dict[str, int]) -> list[torch.Tensor]:
+class IndexLinear(torch.nn.Linear):
+    """`nn.Linear` that also takes the node ids of a featureless type (a 1-D long tensor): rows `W[:, ids].T + b`,
+    equal to `Linear(one_hot(ids))` without building the one-hot block (win-plan card A). Float input: `nn.Linear`."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dtype != torch.long:
+            return super().forward(x)
+        out = torch.nn.functional.embedding(x, self.weight.t())
+        return out if self.bias is None else out + self.bias
+
+
+#: The per-type input layer lists of the models fed by `batch_type_inputs`: HGB's GCN / GAT (NC and LP) and MAGNN
+#: (`fc_list`), HGB's LP RGCN (`i2h`), NSD / CSNN (`TypeProjectedInput.projections`).
+_INPUT_LAYER_PATHS = ("fc_list", "i2h", "input_projection.projections")
+
+
+def accept_node_ids(model: torch.nn.Module) -> torch.nn.Module:
+    """Let `model`'s per-type input Linears take node ids (`batch_type_inputs(..., ids=True)`): each `nn.Linear` there
+    becomes an `IndexLinear` in place, so its parameters (names, shapes, seeded init) are unchanged."""
+    found = False
+    for path in _INPUT_LAYER_PATHS:
+        layers: Any = model
+        for name in path.split("."):
+            layers = getattr(layers, name, None)
+        if layers is None:
+            continue
+        found = True
+        for layer in layers:
+            if type(layer) is torch.nn.Linear:
+                layer.__class__ = IndexLinear
+    if not found:
+        raise TypeError(f"{type(model).__name__} has no per-type input layer list {_INPUT_LAYER_PATHS}.")
+    return model
+
+
+def batch_type_inputs(batch: Any, node_types: tuple[str, ...], num_nodes: dict[str, int],
+                      ids: bool = False) -> list[torch.Tensor]:
     """Per-type input rows of a sampled batch in `node_types` order: the type's `x`, or the one-hot rows of its sampled
     node ids for a featureless type (HGB's identity encoding of attribute-less types, `bundles.build_homogeneous_view`;
-    H2GB's rule for such types is a learned per-node vector, the same thing under a linear input layer)."""
+    H2GB's rule for such types is a learned per-node vector, the same thing under a linear input layer). `ids`: the
+    sampled node ids themselves instead of the one-hot rows, for a model passed through `accept_node_ids`."""
     rows = []
     for node_type in node_types:
         store = batch[node_type]
         x = store.get("x")
-        if x is None:
+        if x is None and ids:
+            x = store.n_id
+        elif x is None:
             ids = store.n_id
             x = torch.zeros(ids.numel(), num_nodes[node_type])
             x[torch.arange(ids.numel()), ids] = 1.0
@@ -636,12 +675,12 @@ def fit_homogeneous_on_hgt(bundle: Any, params: Any, *, fanout_method: str, seed
     plan = minibatch_plan(bundle.dataset, int(params.get("batch_size", 256)))
     labels = data[target].y.long()
     num_classes = int(labels.max()) + 1
-    model = build_model(dims, num_classes).to(device)
+    model = accept_node_ids(build_model(dims, num_classes)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(params.get("lr", 5e-4)),
                                   weight_decay=float(params.get("weight_decay", 1e-4)))
 
     def forward_seeds(batch: Any) -> torch.Tensor:
-        inputs = [x.to(device) for x in batch_type_inputs(batch, node_types, counts)]
+        inputs = [x.to(device) for x in batch_type_inputs(batch, node_types, counts, ids=True)]
         _, edge_index, offsets = hgb_homogeneous_batch(batch, node_types)
         out = forward(model, inputs, edge_index.to(device), sum(x.size(0) for x in inputs))
         start = offsets[target][0]
@@ -665,7 +704,7 @@ def fit_homogeneous_on_hgt(bundle: Any, params: Any, *, fanout_method: str, seed
 
 
 __all__ = [
-    "CLASS_C_REFERENCE_METHOD", "LOADER_WORKERS", "batch_type_inputs", "equal_hop_fanout", "h2gb_input_dims", "H2GB_CONFIG_FOLDERS", "H2GB_CONFIG_METHODS", "MinibatchPlan", "SourceSchedule", "eval_loader",
+    "CLASS_C_REFERENCE_METHOD", "LOADER_WORKERS", "IndexLinear", "accept_node_ids", "batch_type_inputs", "equal_hop_fanout", "h2gb_input_dims", "H2GB_CONFIG_FOLDERS", "H2GB_CONFIG_METHODS", "MinibatchPlan", "SourceSchedule", "eval_loader",
     "eval_steps", "evaluate_split", "fit_homogeneous_on_hgt", "h2gb_config_file", "h2gb_graph", "index_batches", "h2gb_sample_sizes", "hgb_homogeneous_batch", "hgt_loader",
     "is_eval_epoch", "is_source_step", "minibatch_plan", "repeat_fanout", "seed_rows", "stops_early",
     "train_index_minibatch",
