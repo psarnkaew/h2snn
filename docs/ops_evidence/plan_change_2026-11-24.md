@@ -403,3 +403,10 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
     - DBLP A–P seed 0 had its best epoch at 497 of 500; seeds 1–4 stopped at epochs 191–370 with test 0.827–0.866.
     - IMDB M–A seed 1 converged to a lower basin (test 0.666).
   - Card C drafted for the author.
+- **H2S-NN first on TSUBAME** (author, 2026-11-29).
+  - In `t4_auto.py`, `H2SNN_FIRST = True` submits only the `cells_h2snn*` lists. Every baseline list (tuning legs and final seeds) is held, not dropped; backup `t4_auto.py.bak_h2snn_first`.
+  - The queued baseline job 9565207 (`cells_tuning_early` finals, waiting since 2026-11-25) is on `qhold`; release it with `qrls`.
+  - Running baseline legs (9605878, 9611743, 9611744, 9613081; 15 tasks) finish their current leg and are not resubmitted.
+  - H2S-NN legs 9605876/9605877 keep running.
+  - Dry run: IDLE.
+  - Dry run REPORT: `h2snn_node_classification_pdns` line status `exceeds_24h` (18/50 trials). This H2S-NN cell is not resubmitted by the auto rule; the author decides.
