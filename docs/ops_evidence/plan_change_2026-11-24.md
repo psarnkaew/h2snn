@@ -410,3 +410,7 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - H2S-NN legs 9605876/9605877 keep running.
   - Dry run: IDLE.
   - Dry run REPORT: `h2snn_node_classification_pdns` line status `exceeds_24h` (18/50 trials). This H2S-NN cell is not resubmitted by the auto rule; the author decides.
+- **H2S-NN v3b legs cancelled** (author, 2026-11-29: "cancel the H2S-NN jobs for now").
+  - `qdel 9605876` (3 tasks) and `9605877` (2 tasks): the v3b tuning of ogbn-mag, OAG-CS, OAG-Eng, H-Pokec NC and H-Pokec U–U LP.
+  - `t4_auto.py` now has `H2SNN_HOLD = True`, which also holds the `cells_h2snn*` lists (backup `t4_auto.py.bak_h2snn_hold`). The sweep state is kept, so the lists can resume.
+  - Dry run: IDLE. Only the running baseline legs remain; they finish their current leg.
