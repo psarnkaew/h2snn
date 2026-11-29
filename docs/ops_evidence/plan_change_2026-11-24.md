@@ -395,3 +395,11 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - This needs a card for the model session; ops made no change.
 - **H-Pokec rerun stopped** (author go, 2026-11-29): `qdel 9602950` (7 tasks); in `t4_auto.py` the BASE entry `cells_tuning_b2_hpokec_r1128.txt` is commented out (backup `t4_auto.py.bak_hpokec_stop`, lab copy synced); old lists still skip these cells; dry run: IDLE. The same dry run reports 5 more H-Pokec U–U LP cells (R-GCN, HAN, Hetero²Net, HetSheaf, H2SGNN) as `exceeds_24h (0/40 trials)`, consistent with the one-hot input cost (`large_lp_training` uses `batch_type_inputs`).
 - **H2S-NN Freebase NC facts for the diagnostic card** (0b9873d, 100 trials): best val macro-F1 0.298 (median 0.233); the best trial's val loss is 4.21 and the median is 3.14, against ln 7 = 1.95 for a uniform guess over 7 classes, so predictions are confidently wrong. Best epoch median 69; the top 6 trials all have d = 16 (the lowest value in the range), and the best has lr 0.0098, close to the upper end of the range. The sweep tuned only classifier_dropout, d, lr, weight_decay, wisp_max_length and wisp_walks_per_anchor; the card 23 regularisation pack was not applied to Freebase.
+- **H2S-NN tuning ceiling and LP seed spread** (author question, 2026-11-29; analysis only).
+  - The best configuration is found by trial 25–75; val–test correlation is 0.93–1.00, so more trials would not help.
+  - The best test score over all trials is below the best baseline on ACM NC, IMDB NC, IMDB M–A LP, Freebase NC and IEEE-CIS-G NC.
+  - LP final seeds:
+    - ACM P–P seed 1 was stopped at epoch 77 (best epoch 37, test 0.848) during a plateau that seed 0 also went through; the other seeds reached 0.955–0.958.
+    - DBLP A–P seed 0 had its best epoch at 497 of 500; seeds 1–4 stopped at epochs 191–370 with test 0.827–0.866.
+    - IMDB M–A seed 1 converged to a lower basin (test 0.666).
+  - Card C drafted for the author.
