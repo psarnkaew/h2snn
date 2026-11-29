@@ -6,6 +6,32 @@
 
 **Your role:** you are a coding agent. You run diagnostics and candidate fixes on the lab. The model session and the author freeze model v4 on 2026-12-07 from your reports. You never adopt anything yourself.
 
+## Mandate (author, 2026-11-29): win, do not just describe
+- **The aim is the best achievable result, not an honest description of a loss.**
+  - Find the cause, then find the setting, training rule or model change that makes H2S-NN beat or tie the best baseline on your cells. Select on validation.
+  - After the first results, design the next variants yourself and keep going until you win or the 12-06 deadline. Report the best result found and how it was found.
+  - Inside your card's scope you may run small searches on seed 0: up to 40 configurations per cell, random or grid search over your new options and the existing hyperparameters, selected on validation. Then confirm the best on seeds 0–2.
+- **If you see a lever outside your card, report it** in your hand-off. Do not leave it unsaid.
+- **Speed matters most.**
+  - Use TSUBAME gpu_1 (below) whenever the lab queue is slow.
+  - You may cancel your **own** pending lab jobs to move them.
+  - Never cancel another card's or another session's jobs.
+
+## TSUBAME gpu_1 (author, 2026-11-29: every card may use it)
+Toolkit: `/mnt/data/peeradon/h2snn-analysis/winplan_2026-11-29/bin/`. On TSUBAME, `$W` = `${HOME/home/work}` and `$WP` = `$W/winplan`.
+1. **`bash bin/t4_push.sh <CARD>`.** It copies your analysis dir (without `experiments/`, `logs/`, `t4/` and checkpoints), plus `bin/t4` and `inputs_t4`, to `$WP/<CARD>`. Lab paths in text files are rewritten to TSUBAME paths on arrival. Push again after every config change.
+2. **`ssh t4 'bash $W/winplan/bin/wp_checkout.sh <branch> <full sha>'`.** It creates a clean checkout `$W/h2snn-runs/<sha>` (vendor copied, data linked). The control fe25277 checkout exists already.
+3. **Write a run list** `<CARD>/t4_list.txt` on the lab, then push it. One run per line:
+   - format: `<checkout sha> <done-file or -> <command>`;
+   - the command runs in `$W/h2snn-runs/<sha>/H2S-NN` with the `h2snn-b` environment;
+   - use `$WP/<CARD>/…` in paths, for example `fe2527744a22260ca2d5728a2f1ba3867ac37e3e $WP/C/experiments/x/best_test_metrics.json python scripts/train_h2snn.py --config $WP/C/configs/x.yaml`;
+   - configs pushed from the lab have their `output_dir` rewritten automatically.
+4. **`ssh t4 'bash $W/winplan/bin/wp_submit.sh <CARD> $W/winplan/<CARD>/t4_list.txt <TASKS> <H_RT>'`.** It submits a gpu_1 array; task t runs lines t, t+TASKS, … in order. GPU: one H100 94 GB.
+   - **Limits per card:** at most 16 tasks running or queued at a time; `h_rt` ≤ 12:00:00.
+   - Several short runs may share one task in parallel (`cmd1 & cmd2 & wait` on one line) if the memory allows.
+5. **`bash bin/t4_pull.sh <CARD>`.** It copies results back to `<CARD>/t4/`, without checkpoints, and scrubs TSUBAME paths and ids. Read `qstat` only through ssh, and never print the group, login or paths in your reports.
+6. Runs on TSUBAME use the same code checkouts as on the lab. Say in the report which runs ran where, with the GPU type.
+
 ## Hard rules
 1. **Do not change:**
    - the spec, the pre-registration, the results;
