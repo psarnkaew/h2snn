@@ -385,3 +385,11 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
 **H-Pokec rerun progress** (2026-11-29 00:00, about 9 h after the start of job 9602950).
 - Completed trials: CSNN NC 2, GAT NC 1, NSD LP 1 (failed), the other four 0. That is 4–9+ h per trial, so 40 trials would take about 7–15+ days per cell.
 - NSD LP trial 1 failed with `AssertionError: assert 2 <= self.d <= 3` in the orthogonal-map module: the search space pairs a map type that supports only d = 2–3 with a larger d. The sweep goes on to the next trial. This needs a search-space fix in a card; ops made no change.
+
+**2026-11-29 morning.**
+- **Lab: author cancelled the Hetero²Net LastFM LP tuning** ("not going to finish in time; free the GPU"). It was job 18937_5 (2080 Ti, 27 of 40 trials) plus its second leg 18938, which is the last task of `cells_tuning_b1_resume_2080ti.lab.txt`. The state is kept, nothing is deleted, and lab_seeds5_watch does not submit seeds for an unfinished sweep.
+- **Freebase H2SGNN NC (card 24) is done**: 5 seeds, Macro-F1 0.4030 ± 0.1706. Dashboard v46.
+- **Likely cause of the slow H-Pokec reruns (code, card 22 B):** `minibatch.batch_type_inputs` builds a dense one-hot row for every sampled node of a featureless type. Its width is that type's node count, and it is rebuilt on CPU and copied to the GPU every batch.
+  - H-Pokec has 15 featureless interest types, up to 22,067 nodes each (about 77k columns in total).
+  - A Linear layer on a one-hot row is the same as reading that layer's weight column, so an index lookup gives the same result at a fraction of the cost.
+  - This needs a card for the model session; ops made no change.
