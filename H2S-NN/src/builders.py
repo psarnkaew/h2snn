@@ -116,6 +116,10 @@ def build_experiment_components(
     Checkpointer,
     Trainer | LinkPredictionTrainer | GraphClassificationTrainer,
 ]:
+    if not cfg.minibatch_trainer.is_default() and not (
+            cfg.task_type == "node_classification" and cfg.data.training_mode == "minibatch"):
+        raise ValueError("minibatch_trainer options (win-plan card J) belong to the mini-batch node-classification "
+                         "trainer only; leave the section at its defaults.")
     if cfg.task_type == "graph_classification":
         fold = build_graph_classification_dataset(cfg)
         model = build_graph_classification_model(cfg, fold.dims)

@@ -1679,6 +1679,66 @@ class TuningConfig:
 
 
 @dataclass(slots=True)
+class MiniBatchTrainerOptions:
+    """Win-plan card J (mini-batch NC trainer only; every field at its default = off, bit-identical).
+
+    * `log_solver_stats` (J5): at every evaluation, the train block also holds tau and the PCG statistics
+      (iterations, relative residuals; max and mean over the optimizer steps since the last evaluation, and the
+      last step's `diffusion_scalars`). Logging only.
+    * `patience_unit` (J1): `epochs` (default: `bad_epochs += eval_period`) or `evals` (one per evaluation);
+      `early_stopping_patience` is read in that unit.
+    * `lr_schedule` (J2): `none` or `warmup_cosine` (per optimizer step: linear warm-up over
+      `warmup_fraction` of all `epochs x steps` steps, then cosine decay to 0; every parameter group).
+    * `loss` (J6): `cross_entropy`, `weighted_cross_entropy` (`class_weights`, one per class) or `focal`
+      (gamma `focal_gamma`; `class_weights`, if given, as alpha). Training loss only: the logged
+      validation/test loss stays plain cross-entropy.
+    """
+
+    log_solver_stats: bool = False
+    patience_unit: str = "epochs"
+    lr_schedule: str = "none"
+    warmup_fraction: float = 0.05
+    loss: str = "cross_entropy"
+    class_weights: tuple[float, ...] = ()
+    focal_gamma: float = 2.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.log_solver_stats, bool):
+            raise ValueError(f"minibatch_trainer.log_solver_stats must be a boolean, got {self.log_solver_stats!r}.")
+        if self.patience_unit not in ("epochs", "evals"):
+            raise ValueError(f"minibatch_trainer.patience_unit must be epochs or evals, got {self.patience_unit!r}.")
+        if self.lr_schedule not in ("none", "warmup_cosine"):
+            raise ValueError(f"minibatch_trainer.lr_schedule must be none or warmup_cosine, got {self.lr_schedule!r}.")
+        if not 0.0 <= self.warmup_fraction < 1.0:
+            raise ValueError(f"minibatch_trainer.warmup_fraction must be in [0, 1), got {self.warmup_fraction}.")
+        if self.loss not in ("cross_entropy", "weighted_cross_entropy", "focal"):
+            raise ValueError(f"minibatch_trainer.loss must be cross_entropy, weighted_cross_entropy or focal, "
+                             f"got {self.loss!r}.")
+        if self.loss == "weighted_cross_entropy" and not self.class_weights:
+            raise ValueError("minibatch_trainer.loss weighted_cross_entropy needs class_weights.")
+        if self.loss == "cross_entropy" and self.class_weights:
+            raise ValueError("minibatch_trainer.class_weights is read by weighted_cross_entropy and focal only.")
+        if any(not w > 0.0 for w in self.class_weights):
+            raise ValueError(f"minibatch_trainer.class_weights must be positive, got {self.class_weights!r}.")
+        if not self.focal_gamma >= 0.0:
+            raise ValueError(f"minibatch_trainer.focal_gamma must be >= 0, got {self.focal_gamma}.")
+
+    def is_default(self) -> bool:
+        return self == MiniBatchTrainerOptions()
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "MiniBatchTrainerOptions":
+        _reject_unknown_keys("minibatch_trainer", raw, cls)
+        return cls(log_solver_stats=raw.get("log_solver_stats", False),
+                   patience_unit=str(raw.get("patience_unit", "epochs")),
+                   lr_schedule=str(raw.get("lr_schedule", "none")),
+                   warmup_fraction=float(raw.get("warmup_fraction", 0.05)),
+                   loss=str(raw.get("loss", "cross_entropy")),
+                   class_weights=tuple(float(w) for w in raw.get("class_weights", ()) or ()),
+                   focal_gamma=float(raw.get("focal_gamma", 2.0)))
+
+
+@dataclass(slots=True)
 class TrainConfig:
     data: DataConfig = field(default_factory=DataConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -1686,6 +1746,8 @@ class TrainConfig:
     optim: OptimConfig = field(default_factory=OptimConfig)
     tuning: TuningConfig = field(default_factory=TuningConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
+    # Win-plan card J: options of the mini-batch NC trainer (default = off; other trainers refuse them).
+    minibatch_trainer: MiniBatchTrainerOptions = field(default_factory=MiniBatchTrainerOptions)
     epochs: int = 200
     seed: int = 42
     device: str = "cuda"
@@ -1746,6 +1808,7 @@ class TrainConfig:
             optim=OptimConfig.from_dict(raw.get("optim", {})),
             tuning=TuningConfig.from_dict(raw.get("tuning", {}) or {}),
             evaluation=EvaluationConfig.from_dict(raw.get("evaluation", {}) or {}),
+            minibatch_trainer=MiniBatchTrainerOptions.from_dict(raw.get("minibatch_trainer", {}) or {}),
             epochs=int(raw.get("epochs", default_epochs)),
             seed=int(raw.get("seed", 42)),
             device=str(raw.get("device", "cuda")),
@@ -1840,6 +1903,10 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
             parent = child
         if parent is not None and key in parent and parent[key] == off and not isinstance(parent[key], bool):
             del parent[key]
+    # win-plan card J: the mini-batch trainer options at their defaults leave the fingerprint unchanged
+    section = out.get("minibatch_trainer")
+    if isinstance(section, Mapping) and MiniBatchTrainerOptions.from_dict(dict(section)).is_default():
+        del out["minibatch_trainer"]
     return out
 
 

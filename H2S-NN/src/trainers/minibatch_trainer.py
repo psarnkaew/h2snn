@@ -26,6 +26,7 @@ N6; card Part MB, MB4).
 from __future__ import annotations
 
 import json
+import math
 from typing import Callable
 
 import torch
@@ -113,6 +114,9 @@ class MiniBatchNodeTrainer:
         self._best_epoch = -1
         self._evaluation_cells: AnchorCells | None = None
         self.steps_taken = 0
+        self.options = cfg.minibatch_trainer  # win-plan card J (defaults = off)
+        self._scheduler = None
+        self._solver_window: list[dict[str, float]] = []
 
     # ------------------------------------------------------------------ draws and batches
     def _cells(self, graph: PreparedH2SData, anchors: torch.Tensor, seed: int) -> AnchorCells:
@@ -133,6 +137,66 @@ class MiniBatchNodeTrainer:
         if multilabel:
             return nn.functional.binary_cross_entropy_with_logits(logits, labels.float())
         return nn.functional.cross_entropy(logits, labels)
+
+    def _train_loss(self, logits: torch.Tensor, labels: torch.Tensor, multilabel: bool) -> torch.Tensor:
+        """The training loss (card J6); the default is `_loss`, unchanged."""
+        loss = self.options.loss
+        if loss == "cross_entropy":
+            return self._loss(logits, labels, multilabel)
+        if multilabel:
+            raise ValueError(f"minibatch_trainer.loss {loss!r} is defined for single-label targets only.")
+        weight = None
+        if self.options.class_weights:
+            if len(self.options.class_weights) != logits.shape[-1]:
+                raise ValueError(f"minibatch_trainer.class_weights has {len(self.options.class_weights)} entries, "
+                                 f"the task {logits.shape[-1]} classes.")
+            weight = torch.tensor(self.options.class_weights, dtype=logits.dtype, device=logits.device)
+        if loss == "weighted_cross_entropy":  # = H2GB's weighted_cross_entropy with loss_fun_weight (card 17)
+            return nn.functional.cross_entropy(logits, labels, weight=weight)
+        # focal: mean over the batch of -alpha_y (1 - p_y)^gamma log p_y
+        log_p = nn.functional.log_softmax(logits, dim=-1).gather(-1, labels.view(-1, 1)).squeeze(-1)
+        terms = -((1.0 - log_p.exp()) ** self.options.focal_gamma) * log_p
+        if weight is not None:
+            terms = terms * weight[labels]
+        return terms.mean()
+
+    def _lr_scheduler(self, graph: PreparedH2SData):
+        """J2: per optimizer step, linear warm-up over `warmup_fraction` of all steps, then cosine to 0."""
+        if self.options.lr_schedule == "none" or self.optimizer is None:
+            return None
+        batch_size, epoch_targets = self.batch_plan(graph)
+        total = self.cfg.epochs * steps_per_epoch(epoch_targets, batch_size)
+        warmup = int(math.ceil(self.options.warmup_fraction * total))
+
+        def factor(step: int) -> float:
+            if step < warmup:
+                return (step + 1) / warmup
+            return 0.5 * (1.0 + math.cos(math.pi * min(step - warmup, total - warmup) / max(1, total - warmup)))
+
+        return torch.optim.lr_scheduler.LambdaLR(self.optimizer, factor)
+
+    def _solver_summary(self) -> dict[str, float]:
+        """J5: tau after the last step, the last step's diffusion scalars, and max/mean of the PCG statistics
+        over the steps since the last evaluation (the window is then cleared)."""
+        out = {f"last_{k}": float(v) for k, v in self.model.diffusion_scalars().items()}
+        if "last_tau" in out:
+            out["tau"] = out.pop("last_tau")
+        window, self._solver_window = self._solver_window, []
+        for key in ("pcg_fwd_iters", "pcg_bwd_iters", "pcg_fwd_rel_residual", "pcg_bwd_rel_residual"):
+            values = [row[key] for row in window if key in row]
+            if values:
+                out[f"{key}_max"] = max(values)
+                out[f"{key}_mean"] = sum(values) / len(values)
+        converged = [row["pcg_converged"] for row in window if "pcg_converged" in row]
+        if converged:
+            out["pcg_converged_min"] = min(converged)
+        if self.optimizer is not None:
+            out["lr"] = float(self.optimizer.param_groups[0]["lr"])
+        return out
+
+    def _bad_increment(self, period: int) -> int:
+        """J1: patience counted in epochs (default, `period` per evaluation) or in evaluations (1)."""
+        return 1 if self.options.patience_unit == "evals" else period
 
     def _metrics(self, logits: torch.Tensor, labels: torch.Tensor,
                  multilabel: bool) -> dict[str, float]:
@@ -163,10 +227,14 @@ class MiniBatchNodeTrainer:
             _, batch = self._batch(graph, targets, cells)
             self.optimizer.zero_grad()
             logits = self.model(batch, epoch=epoch).logits
-            loss = self._loss(logits, batch.target_y, batch.is_multilabel)  # mean over the batch
+            loss = self._train_loss(logits, batch.target_y, batch.is_multilabel)  # mean over the batch
             check_finite_loss(loss, epoch)
             loss.backward()
             self.optimizer.step()
+            if self._scheduler is not None:
+                self._scheduler.step()
+            if self.options.log_solver_stats:
+                self._solver_window.append(dict(self.model.last_solver_stats))
             self.steps_taken += 1
             losses.append(loss.detach())
         return {"loss": float(torch.stack(losses).mean()), "steps": float(len(losses))}
@@ -211,6 +279,7 @@ class MiniBatchNodeTrainer:
         graph = graph.to(self.device)
         eval_graph = graph if same else eval_graph.to(self.device)
         order = TrainingOrder(graph.target_indices[graph.target_train_mask], self.cfg.seed)
+        self._scheduler = self._lr_scheduler(graph)
         with logged_stop_conditions(self.logger):
             self._run(graph, eval_graph, order, epoch_callback)
 
@@ -245,6 +314,8 @@ class MiniBatchNodeTrainer:
             train_metrics = self.train_epoch(graph, order, epoch)
             if epoch % period and epoch != last:
                 continue
+            if self.options.log_solver_stats:
+                train_metrics.update(self._solver_summary())
             subset_metrics = self.evaluate_split(eval_graph, subset_mask)  # no test pass (B1a)
             self.logger.log(epoch, train_metrics, subset_metrics, {})
             self.checkpointer.save(model=self.model, optimizer=self.optimizer, epoch=epoch,
@@ -256,7 +327,7 @@ class MiniBatchNodeTrainer:
                 bad_epochs = 0
                 best_subset, best_state = subset_metrics["macro_f1"], _cpu_state(self.model)
             else:
-                bad_epochs += period
+                bad_epochs += self._bad_increment(period)
             if epoch_callback is not None:
                 epoch_callback(epoch, train_metrics, subset_metrics, {})
             if bad_epochs >= self.cfg.early_stopping_patience:
@@ -288,6 +359,8 @@ class MiniBatchNodeTrainer:
             train_metrics = self.train_epoch(graph, order, epoch)
             if epoch % period and epoch != last:
                 continue
+            if self.options.log_solver_stats:
+                train_metrics.update(self._solver_summary())
             val_metrics = self.evaluate_split(eval_graph, eval_graph.target_val_mask)
             test_metrics = self.evaluate_split(eval_graph, eval_graph.target_test_mask)
             self.logger.log(epoch, train_metrics, val_metrics, test_metrics)
@@ -303,7 +376,7 @@ class MiniBatchNodeTrainer:
                     **{f"val_{k}": v for k, v in val_metrics.items()},
                     **{f"test_{k}": v for k, v in test_metrics.items()}}
             else:
-                bad_epochs += period
+                bad_epochs += self._bad_increment(period)
             if epoch_callback is not None:
                 epoch_callback(epoch, train_metrics, val_metrics, test_metrics)
             if bad_epochs >= self.cfg.early_stopping_patience:
