@@ -538,6 +538,7 @@ class H2SNN(nn.Module):
         self.theta_tau: nn.Parameter | None = None
         self.free_cell_maps: FreeIncidenceMaps | None = None
         self.stop_limits = (model_config.tau_stop, model_config.log_weight_range_stop)
+        self.tau_cap = float(model_config.tau_max)  # card J: 0 = no cap
         self._current_epoch = -1
         self.solver_settings = (model_config.solver_warmup_epochs,
                                 model_config.solver_warmup_tolerance,
@@ -550,7 +551,8 @@ class H2SNN(nn.Module):
         self._warm_start: torch.Tensor | None = None
         self._warm_start_key: tuple = ()
         if anchored:
-            self.theta_tau = nn.Parameter(torch.tensor(math.log(model_config.tau_init)))
+            self.theta_tau = nn.Parameter(torch.tensor(math.log(model_config.tau_init)),
+                                          requires_grad=model_config.tau_learnable)  # card J: freeze
             if self.arm == "free_cell_maps":
                 latent_dim = (self.path_encoder.latent_dim if self.path_encoder is not None
                               else model_config.face_mlp_hidden_dim)
@@ -614,7 +616,13 @@ class H2SNN(nn.Module):
         """`exp(theta_tau)` of the anchored solve; None under `h0_only_readout`."""
         if self.theta_tau is None:
             return None
-        return torch.exp(self.theta_tau)
+        return torch.exp(self.solve_theta())
+
+    def solve_theta(self) -> torch.Tensor:
+        """theta_tau as the solve uses it: clamped at log(tau_max) when the card-J cap is on."""
+        if self.tau_cap > 0.0:
+            return self.theta_tau.clamp(max=math.log(self.tau_cap))  # type: ignore[union-attr]
+        return self.theta_tau  # type: ignore[return-value]
 
     def diffusion_scalars(self) -> dict[str, float]:
         """tau and the last solve's PCG statistics, and log w_f of the last forward, for per-epoch
@@ -897,7 +905,7 @@ class H2SNN(nn.Module):
             y0 = self._warm_start  # the evaluation draw is fixed: warm start from the last epoch
         stats = SolveStats()
         try:
-            y_star = anchored_solve(build, h0, self.theta_tau, params, tolerance, max_iterations,
+            y_star = anchored_solve(build, h0, self.solve_theta(), params, tolerance, max_iterations,
                                     stats, y0=y0, scope_rows=scope_rows, num_scopes=num_scopes)
         except PCGConvergenceError as exc:  # T_max: name the epoch and the limit (K5), re-raise
             exc.condition, exc.value, exc.limit, exc.epoch = (

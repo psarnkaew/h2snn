@@ -347,11 +347,12 @@ class AnchoredSolve(torch.autograd.Function):
                 operator_g = ctx.build(*params_g)
                 scalar = torch.exp(theta_g) * (lam.detach()
                                                * operator_g.apply_normalized(y_star.detach())).sum()
-                leaves = [theta_g] + [p for p, w in zip(params_g, wanted) if w]
+                # card J: theta_tau is a leaf only when it needs a gradient (frozen tau: it does not)
+                leaves = ([theta_g] if needs[2] else []) + [p for p, w in zip(params_g, wanted) if w]
                 grads = torch.autograd.grad(scalar, leaves, allow_unused=True)
             if needs[2]:
                 grad_theta = None if grads[0] is None else -grads[0]
-            index = 1
+            index = 1 if needs[2] else 0
             for i, w in enumerate(wanted):
                 if w:
                     g = grads[index]

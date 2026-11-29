@@ -4,6 +4,8 @@ J5 log_solver_stats: logging only (same result as off) and tau / PCG keys in the
 J1 patience_unit evals: patience counted per evaluation, not per `eval_period` epochs.
 J2 lr_schedule warmup_cosine: linear warm-up to lr, cosine to 0 over all steps.
 J6 loss: weighted CE = F.cross_entropy(weight=w); focal with gamma 0 = (weighted) CE.
+tau options (model.tau_learnable false = theta_tau frozen; model.tau_max = cap): one epoch leaves a frozen
+theta unchanged; a cap below tau_init gives tau = tau_max.
 """
 
 from __future__ import annotations
@@ -90,6 +92,30 @@ class WinplanJTests(unittest.TestCase):
             tr.options = replace(tr.options, focal_gamma=2.0)
             self.assertLess(float(tr._train_loss(logits, labels, False)),
                             float(torch.nn.functional.cross_entropy(logits, labels)))
+
+
+class TauOptionTests(unittest.TestCase):
+    def test_tau_freeze_and_cap(self) -> None:
+        import tests.test_partMB_trainer as mb
+
+        original = mb._raw
+        for model_keys in ({"tau_learnable": False, "tau_init": 2.0}, {"tau_init": 4.0, "tau_max": 1.5}):
+            def raw(*args, _keys=model_keys, **kwargs):
+                payload = original(*args, **kwargs)
+                payload["model"].update(_keys)
+                return payload
+
+            with self.subTest(**model_keys), mock.patch.object(mb, "_raw", raw), \
+                    trainer_for(8, 16) as (cfg, graph, model, tr):
+                from src.trainers.minibatch_trainer import TrainingOrder
+
+                theta = float(model.theta_tau.detach())
+                tr.train_epoch(graph, TrainingOrder(graph.target_indices[graph.target_train_mask], cfg.seed), 0)
+                if "tau_max" in model_keys:
+                    self.assertAlmostEqual(float(model.tau()), 1.5, places=5)
+                else:
+                    self.assertEqual(float(model.theta_tau.detach()), theta)
+                    self.assertAlmostEqual(float(model.tau()), 2.0, places=5)
 
 
 if __name__ == "__main__":

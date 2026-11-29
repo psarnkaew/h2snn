@@ -1427,6 +1427,11 @@ class ModelConfig:
     arm: str = "full"
     # tau = exp(theta), theta initialised to log(tau_init); own optimizer group (D-B4). Fixed.
     tau_init: float = 1.0
+    # Win-plan card J (tau drift): `tau_learnable: false` freezes theta_tau at log(tau_init) (no gradient);
+    # `tau_max > 0` caps tau at tau_max (theta clamped at log(tau_max) in every forward; no gradient above
+    # the cap). Defaults (true, 0 = no cap) = off, bit-identical.
+    tau_learnable: bool = True
+    tau_max: float = 0.0
     # PCG relative tolerance (spec §6: 1e-3 for the first `solver_warmup_epochs` epochs, then 1e-4;
     # a fixed schedule) and T_max (a stop condition: the solve raises when it is reached). Fixed,
     # never tuned (card §3).
@@ -1453,6 +1458,10 @@ class ModelConfig:
             raise ValueError(f"model.arm must be one of {V3B_ARMS}, got {self.arm!r}.")
         if not self.tau_init > 0.0:
             raise ValueError(f"model.tau_init must be positive, got {self.tau_init}.")
+        if not isinstance(self.tau_learnable, bool):
+            raise ValueError(f"model.tau_learnable must be a boolean, got {self.tau_learnable!r}.")
+        if self.tau_max < 0.0:
+            raise ValueError(f"model.tau_max must be >= 0 (0 = no cap), got {self.tau_max}.")
         for name in ("tau_stop", "log_weight_range_stop"):
             if not getattr(self, name) > 0.0:
                 raise ValueError(f"model.{name} must be positive, got {getattr(self, name)}.")
@@ -1523,6 +1532,8 @@ class ModelConfig:
             propagation=str(raw.get("propagation", "anchored")),
             arm=str(raw.get("arm", "full")),
             tau_init=float(raw.get("tau_init", 1.0)),
+            tau_learnable=raw.get("tau_learnable", True),
+            tau_max=float(raw.get("tau_max", 0.0)),
             solver_tolerance=float(raw.get("solver_tolerance", 1e-4)),
             solver_warmup_tolerance=float(raw.get("solver_warmup_tolerance", 1e-3)),
             # Not cast with int(): 2.9 or `true` must fail validation.
@@ -1904,6 +1915,10 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
         if parent is not None and key in parent and parent[key] == off and not isinstance(parent[key], bool):
             del parent[key]
     # win-plan card J: the mini-batch trainer options at their defaults leave the fingerprint unchanged
+    model = out.get("model")
+    if isinstance(model, Mapping) and (model.get("tau_learnable", True) is True
+                                       and float(model.get("tau_max", 0.0)) == 0.0):
+        out["model"] = {k: v for k, v in model.items() if k not in ("tau_learnable", "tau_max")}
     section = out.get("minibatch_trainer")
     if isinstance(section, Mapping) and MiniBatchTrainerOptions.from_dict(dict(section)).is_default():
         del out["minibatch_trainer"]
