@@ -140,7 +140,10 @@ class TD1NodeToEdgeSheaf(nn.Module):
         checkpoint: bool = True,
         shared_role_relations: tuple[int, ...] = (),
         identity_maps: bool = False,
+        input_dim: int | None = None,
     ) -> None:
+        """`input_dim`: width of the node features the edge MLP reads (win-plan card F2: a stalk block
+        of width d reads the full h0); None = d (the current model)."""
         super().__init__()
         validate_map_rank(map_rank, d)
         if scale_eps <= 0.0:
@@ -165,7 +168,8 @@ class TD1NodeToEdgeSheaf(nn.Module):
         # W_r per relation, N(0, 1); U_r = thin-QR(W_r).Q.
         self.subspace_params = nn.Parameter(torch.empty(num_relations, d, map_rank))
         nn.init.normal_(self.subspace_params, mean=0.0, std=1.0)
-        self.edge_mlp = _build_mlp(2 * d + d_r, hidden_dim, self.num_skew + 1)
+        feature_dim = d if input_dim is None else int(input_dim)
+        self.edge_mlp = _build_mlp(2 * feature_dim + d_r, hidden_dim, self.num_skew + 1)
         last = self.edge_mlp[-1]
         with torch.no_grad():  # C_e = 0 at init; the scale row keeps the default Linear init
             last.weight[:self.num_skew].zero_()

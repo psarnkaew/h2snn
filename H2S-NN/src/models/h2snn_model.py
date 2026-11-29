@@ -435,6 +435,7 @@ class H2SNN(nn.Module):
                 type_num_nodes=dims.type_num_nodes,
                 type_offsets=dims.type_offsets,
                 input_dropout=model_config.input_dropout,
+                num_layers=model_config.encoder_layers,
             )
         self.relation_embedding = nn.Embedding(dims.num_relations, model_config.d_r)
         # rho(r) = r relations of the data's fact layer (the GC path builder needs them).
@@ -448,8 +449,17 @@ class H2SNN(nn.Module):
         # Spec 1.25 Z1: the geometry (maps, fact weights, g) reads each endpoint's h0 only; the
         # relational context c is removed.
         # Spec 1.25 Z2: TD-1 maps, one frame per relation with rho(r) != r, rank m = map_rank.
+        # Win-plan card F2: k = sheaf_channels stalk blocks of width d / k, each with its own TD-1 maps
+        # (`node_to_edge` is block 0, `channel_sheaves` blocks 1..k-1); every block's edge MLP reads the
+        # full h0. k = 1: the current model (no extra module, no RNG drawn).
+        self.sheaf_channels = int(model_config.sheaf_channels)
+        channels = self.sheaf_channels
+        if channels > 1 and (self.identity_maps or model_config.arm != "full" or not anchored):
+            raise ValueError("model.sheaf_channels > 1 needs propagation anchored, arm full and "
+                             "TD-1 maps (not ablation.fact_maps_identity).")
+        block_kwargs = dict(input_dim=d) if channels > 1 else {}
         self.node_to_edge = TD1NodeToEdgeSheaf(
-            d=d,
+            d=d // channels,
             d_r=model_config.d_r,
             num_relations=dims.num_relations,
             hidden_dim=model_config.edge_mlp_hidden_dim,
@@ -459,7 +469,16 @@ class H2SNN(nn.Module):
             checkpoint=model_config.checkpointing,
             shared_role_relations=self.shared_role_relations,
             identity_maps=self.identity_maps,
+            **block_kwargs,
         )
+        self.channel_sheaves = nn.ModuleList([
+            TD1NodeToEdgeSheaf(
+                d=d // channels, d_r=model_config.d_r, num_relations=dims.num_relations,
+                hidden_dim=model_config.edge_mlp_hidden_dim, map_rank=model_config.map_rank,
+                scale_eps=model_config.map_scale_eps, orthogonal_map=model_config.orthogonal_map,
+                checkpoint=model_config.checkpointing,
+                shared_role_relations=self.shared_role_relations, input_dim=d)
+            for _ in range(channels - 1)])
         # N2c (pre-registration §4.3): C_e = 0 in evaluation forwards only (a training forward raises).
         self.type_only_maps = config.evaluation.type_only_maps
         # Card 5 U2 (ablation plan v2 F3): in an evaluation forward, every cell through one of these
@@ -526,10 +545,16 @@ class H2SNN(nn.Module):
                 pooling=model_config.graph_pooling,
             )
         else:
+            hidden_layers = []  # win-plan card F3: classifier_layers - 2 extra hidden blocks (none at 2)
+            for _ in range(model_config.classifier_layers - 2):
+                hidden_layers += [nn.Linear(model_config.classifier_hidden_dim,
+                                            model_config.classifier_hidden_dim),
+                                  nn.GELU(), nn.Dropout(model_config.classifier_dropout)]
             self.readout = nn.Sequential(
                 nn.Linear(representation_dim, model_config.classifier_hidden_dim),
                 nn.GELU(),
                 nn.Dropout(model_config.classifier_dropout),
+                *hidden_layers,
                 nn.Linear(model_config.classifier_hidden_dim, dims.num_classes),
             )
         # v3-B (created last, as before the legacy removal). tau = exp(theta_tau),
@@ -798,6 +823,10 @@ class H2SNN(nn.Module):
             relation_embeddings=self.relation_embedding.weight, type_only=type_only,
         )
         maps, factors = sheaf.maps, sheaf.factors
+        block_factors = [factors] + [  # card F2: the factors of every stalk block (block 0 first)
+            extra(h=geometry, edge_index=edge_index, edge_type=edge_type,
+                  relation_embeddings=self.relation_embedding.weight, type_only=type_only).factors
+            for extra in self.channel_sheaves]
         groups = tuple(group for group in face_groups if group.num_faces > 0)
         arm = self.arm
         cells_in_solve = arm not in ("closure_only", "no_path_cells", "instance_features")
@@ -897,8 +926,23 @@ class H2SNN(nn.Module):
             y0 = self._warm_start  # the evaluation draw is fixed: warm start from the last epoch
         stats = SolveStats()
         try:
-            y_star = anchored_solve(build, h0, self.theta_tau, params, tolerance, max_iterations,
-                                    stats, y0=y0, scope_rows=scope_rows, num_scopes=num_scopes)
+            if self.sheaf_channels == 1:
+                y_star = anchored_solve(build, h0, self.theta_tau, params, tolerance, max_iterations,
+                                        stats, y0=y0, scope_rows=scope_rows, num_scopes=num_scopes)
+            else:
+                # Card F2: the maps are block-diagonal, so the energy splits into k decoupled anchored
+                # systems on the stalk blocks of h0 (shared tau and beta_f); x* = their concatenation.
+                width = self.d // self.sheaf_channels
+                solved = []
+                for b, f in enumerate(block_factors):
+                    cols = slice(b * width, (b + 1) * width)
+                    solved.append(anchored_solve(
+                        build, h0[:, cols].contiguous(), self.theta_tau,
+                        (f.scale, f.rotation, f.subspaces, f.frames, *betas, *free_params),
+                        tolerance, max_iterations, stats,
+                        y0=None if y0 is None else y0[:, cols].contiguous(),
+                        scope_rows=scope_rows, num_scopes=num_scopes))
+                y_star = torch.cat(solved, dim=-1)
         except PCGConvergenceError as exc:  # T_max: name the epoch and the limit (K5), re-raise
             exc.condition, exc.value, exc.limit, exc.epoch = (
                 "T_max", float(max_iterations), float(max_iterations), epoch)
