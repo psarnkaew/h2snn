@@ -1,0 +1,18 @@
+model: gcn
+task: node_classification
+dataset: dblp
+source: 'vendor/HGB/NC/benchmark/methods/GNN/README.md: `python run.py --dataset DBLP --model-type gcn --weight-decay 1e-6
+  --lr 1e-3`'
+notes: 'Win-plan PUB (2026-12-01): HGB''s per-dataset command, transcribed for a re-run of this filled cell (Table 1 keeps
+  HGB''s number until the author decides). Flags absent from the command are run.py argparse defaults (hidden-dim 64, num-heads
+  8, epoch 300, patience 30, num-layers 2, dropout 0.5, feats-type 3). HGB trains with Adam and stops on validation loss;
+  the adapter trains with AdamW and selects on validation macro-F1 (hgb_gnn.py deviations).'
+params:
+  feats_type: 3
+  hidden_dim: 64
+  num_layers: 2
+  dropout: 0.5
+  lr: 0.001
+  weight_decay: 1.0e-06
+  epochs: 300
+  early_stopping: 30

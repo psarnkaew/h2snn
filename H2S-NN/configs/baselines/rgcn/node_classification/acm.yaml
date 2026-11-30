@@ -1,0 +1,19 @@
+model: rgcn
+task: node_classification
+dataset: acm
+source: 'vendor/HGB/NC/benchmark/methods/RGCN/README.md: `python entity_classify.py --dataset=acm -e 150 --gpu=3`'
+notes: 'Win-plan PUB (2026-12-01): HGB''s command, transcribed for a re-run of this filled cell. Flags absent from the command
+  are entity_classify.py argparse defaults (feats-type 3, n-hidden 16, n-layers 3, n-bases -1, dropout 0, lr 1e-2, l2norm
+  0); optimizer Adam as entity_classify.py:239. HGB has no early stopping (150 epochs, best validation epoch), hence early_stopping
+  = epochs.'
+params:
+  feats_type: 3
+  hidden_dim: 16
+  n_layers: 3
+  n_bases: -1
+  dropout: 0.0
+  lr: 0.01
+  weight_decay: 0.0
+  optimizer: adam
+  epochs: 150
+  early_stopping: 150

@@ -1,0 +1,18 @@
+model: gcn
+task: node_classification
+dataset: imdb
+source: 'vendor/HGB/NC/benchmark/methods/GNN/README.md: `python run_multi.py --dataset IMDB --model-type gcn --feats-type
+  0 --num-layers 3`'
+notes: 'Win-plan PUB (2026-12-01): HGB''s per-dataset command, transcribed for a re-run of this filled cell (Table 1 keeps
+  HGB''s number until the author decides). Flags absent from the command are run_multi.py argparse defaults (hidden-dim 64,
+  num-heads 8, epoch 300, patience 30, lr 1e-3, dropout 0.5, weight-decay 1e-4). HGB trains with Adam and stops on validation
+  loss; the adapter trains with AdamW and selects on validation macro-F1 (hgb_gnn.py deviations).'
+params:
+  feats_type: 0
+  hidden_dim: 64
+  num_layers: 3
+  dropout: 0.5
+  lr: 0.001
+  weight_decay: 0.0001
+  epochs: 300
+  early_stopping: 30

@@ -1,0 +1,19 @@
+model: gat
+task: node_classification
+dataset: dblp
+source: 'vendor/HGB/NC/benchmark/methods/GNN/README.md: `python run.py --dataset DBLP --model-type gat`'
+notes: 'Win-plan PUB (2026-12-01): HGB''s per-dataset command, transcribed for a re-run of this filled cell (Table 1 keeps
+  HGB''s number until the author decides). Flags absent from the command are run.py argparse defaults (hidden-dim 64, num-heads
+  8, epoch 300, patience 30, num-layers 2, lr 5e-4, dropout 0.5, weight-decay 1e-4, slope 0.05, feats-type 3). HGB trains
+  with Adam and stops on validation loss; the adapter trains with AdamW and selects on validation macro-F1 (hgb_gnn.py deviations).'
+params:
+  feats_type: 3
+  hidden_dim: 64
+  num_layers: 2
+  num_heads: 8
+  dropout: 0.5
+  slope: 0.05
+  lr: 0.0005
+  weight_decay: 0.0001
+  epochs: 300
+  early_stopping: 30
