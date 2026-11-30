@@ -298,6 +298,19 @@ def build_dataset(config: TrainConfig) -> PreparedH2SData:
         print(f"[card D] featureless_input {config.model.featureless_input}: widths {feature_dims}, "
               f"info {feature_info}", flush=True)
 
+    metapath_features = None
+    if config.data.metapath_feature_hops > 0:  # win-plan card MPF: features only, before label columns
+        from src.data.metapath_features import build_metapath_features
+
+        metapath_features, mp_names, mp_info = build_metapath_features(
+            raw_x, dict(feature_dims), raw_edge_index, node_slices, node_type_names,
+            config.data.target_node_type, config.data.metapath_feature_hops,
+            cache_dir=config.data.metapath_feature_cache,
+            cache_key=f"{config.data.dataset_name}|{config.data.feature_normalization}")
+        print(f"[card MPF] metapath_feature_hops {config.data.metapath_feature_hops}: blocks "
+              f"{[f'{n}:{b.size(1)}' for n, b in zip(mp_names, metapath_features)]}, info {mp_info}",
+              flush=True)
+
     label_input = None
     if config.data.label_input_hops > 0:  # card D: training labels as an extra target input
         raw_x, feature_dims, label_input = _append_label_input(
@@ -371,4 +384,5 @@ def build_dataset(config: TrainConfig) -> PreparedH2SData:
         metrics=metrics,
         fact_layer=fact_layer,
         label_input=label_input,
+        metapath_features=metapath_features,
     )

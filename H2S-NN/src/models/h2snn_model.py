@@ -52,6 +52,7 @@ from src.models.sheaf_energy import (
     SheafEnergyOperator,
     build_cell_group,
 )
+from src.models.metapath_fusion import MetaPathFeatureFusion
 from src.models.node_encoder import TypeSpecificNodeEncoder
 from src.models.orthogonal import Orthogonal
 from src.models.sheaf_maps import TD1Factors, TD1NodeToEdgeSheaf, validate_map_rank
@@ -113,6 +114,8 @@ class ModelDims(NamedTuple):
     # read a per-cell action embedding (relation embedding + one-hot hop direction -1/0/+1) of
     # width d_r + 3 per hop; False = one relation token per group (schema and DFS builders).
     path_actions: bool = False
+    # Win-plan card MPF: widths of the meta-path pre-propagated feature blocks (empty = off).
+    metapath_feature_dims: tuple[int, ...] = ()
 
     @classmethod
     def from_prepared_data(cls, data: PreparedH2SData) -> "ModelDims":
@@ -132,6 +135,8 @@ class ModelDims(NamedTuple):
             type_offsets=type_offsets,
             face_lengths=face_lengths_of(data.face_groups),
             self_inverse_relations=_self_inverse_of(data),
+            metapath_feature_dims=(() if data.metapath_features is None
+                                   else tuple(int(b.size(1)) for b in data.metapath_features)),
         )
 
     @classmethod
@@ -558,6 +563,11 @@ class H2SNN(nn.Module):
         representation_dim = d if self.h0_only else (2 * d if self.ego_head else d)
         if anchored and self.arm == "instance_features":
             representation_dim += d
+        # Win-plan card MPF: the fused meta-path feature vector also enters the classifier.
+        mpf_on = config.data.metapath_feature_hops > 0
+        self.metapath_feature_to_classifier = mpf_on and model_config.metapath_feature_to_classifier
+        if self.metapath_feature_to_classifier:
+            representation_dim += d
         self.readout: nn.Sequential | None = None
         self.link_readout: LinkPredictionReadout | None = None
         self.graph_readout: GraphReadout | None = None
@@ -615,6 +625,16 @@ class H2SNN(nn.Module):
                     max_positions=max(dims.face_lengths, default=1),
                     orthogonal_map=model_config.orthogonal_map,
                 )
+
+        # Win-plan card MPF (created last, so every other module draws the same init as without it).
+        self.metapath_fusion: MetaPathFeatureFusion | None = None
+        if mpf_on:
+            if self.task_type != "node_classification" or not dims.metapath_feature_dims:
+                raise ValueError("data.metapath_feature_hops needs the meta-path feature blocks of "
+                                 "node-classification data (src/data/metapath_features.py).")
+            self.metapath_fusion = MetaPathFeatureFusion(
+                dims.metapath_feature_dims, d, model_config.metapath_feature_fusion,
+                model_config.metapath_feature_dropout, model_config.metapath_feature_input_dropout)
 
     def _knockout(self, face_groups, scope_index, groups, betas, weights, latents, global_node_id):
         """F3 face knockout at evaluation (card 5 U2): every cell with a node in `knockout_nodes`
@@ -811,11 +831,16 @@ class H2SNN(nn.Module):
         epoch: int = -1,
         global_node_id: torch.Tensor | None = None,
         scope_index: ScopeIndex | None = None,
+        target_extra: tuple[int, torch.Tensor] | None = None,
     ) -> EncodedState:
         """Shared encoder for all three tasks (a graph batch is one disjoint union). `epoch` sets
         the anchored solver's tolerance (fixed schedule; -1 = the final tolerance);
         `global_node_id` maps a batch of scopes to the whole graph's node ids (Part MB)."""
         h0 = self.encode_nodes(x, node_type, global_node_id)
+        if target_extra is not None:  # card MPF: (start row, [n, d]) added to a contiguous row range
+            start, extra = target_extra
+            stop = start + extra.size(0)
+            h0 = torch.cat([h0[:start], h0[start:stop] + extra, h0[stop:]], dim=0)
         if self.h0_only:
             return EncodedState(h0=h0, x_star=h0, representation=h0, operator=None)
         return self._encode_anchored(h0, edge_index, edge_type, face_groups, num_nodes, epoch,
@@ -1034,12 +1059,23 @@ class H2SNN(nn.Module):
                 f"forward() is the node-classification head; this model was built for "
                 f"'{self.task_type}' (use encode() with link_readout / graph_readout)."
             )
+        target_extra = None
+        if self.metapath_fusion is not None:  # card MPF
+            if data.metapath_features is None or data.global_node_id is not None:
+                raise ValueError("the model was built with data.metapath_feature_hops; the full-batch "
+                                 "data must carry its meta-path feature blocks.")
+            target_start = int(data.node_slices[data.target_node_type][0])
+            target_extra = (target_start, self.metapath_fusion(data.metapath_features))
         encoded = self.encode(
             data.x, data.node_type, data.edge_index, data.edge_type, data.face_groups,
             data.num_nodes, epoch=epoch, global_node_id=data.global_node_id,
-            scope_index=data.scope_index,
+            scope_index=data.scope_index, target_extra=target_extra,
         )
-        logits = self.readout(encoded.representation[data.target_indices])
+        representation = encoded.representation[data.target_indices]
+        if self.metapath_feature_to_classifier:
+            representation = torch.cat(
+                [representation, target_extra[1][data.target_indices - target_extra[0]]], dim=-1)
+        logits = self.readout(representation)
         operator = encoded.operator
         if operator is None:
             return H2SNNOutput(logits=logits, x_star=encoded.x_star, h0=encoded.h0,

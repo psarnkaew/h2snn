@@ -108,6 +108,9 @@ class PreparedH2SData:
     scope_index: ScopeIndex | None = None
     # Win-plan card D (`data.label_input_hops`): the training-label input (`LabelInput`); None = off.
     label_input: object | None = None
+    # Win-plan card MPF (`data.metapath_feature_hops`): one [n_target, w] block per meta-path of the
+    # target type's pre-propagated features (`src/data/metapath_features.py`); None = off.
+    metapath_features: tuple[torch.Tensor, ...] | None = None
 
     @property
     def num_nodes(self) -> int:
@@ -147,4 +150,6 @@ class PreparedH2SData:
                             else self.global_node_id.to(device)),
             scope_index=None if self.scope_index is None else self.scope_index.to(device),
             label_input=None if self.label_input is None else self.label_input.to(device),
+            metapath_features=(None if self.metapath_features is None
+                               else tuple(b.to(device) for b in self.metapath_features)),
         )

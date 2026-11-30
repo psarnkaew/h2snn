@@ -868,6 +868,14 @@ class DataConfig:
     # is the loss set (labels withheld from the input), the rest feed the input. Evaluation reads
     # all training labels.
     label_input_loss_fraction: float = 0.5
+    # Win-plan card MPF: SeHGNN-style meta-path pre-propagated feature input. 0 (default) = off.
+    # 1..3 = for every node-type meta-path of 1..hops hops from the target type, the end type's
+    # input features (raw, or card D's fixed features on all-featureless graphs; types without
+    # features are skipped) averaged along the path (row-normalised type adjacency, products along
+    # the path), one block per meta-path, read by `model.metapath_feature_*`. Features only, no
+    # labels. Node classification, full batch only. Optional cache dir ("" = no cache).
+    metapath_feature_hops: int = 0
+    metapath_feature_cache: str = ""
 
     # --- all tasks: fact layer (plan §9.1) ---
     # "tied": one oriented 1-cell per fact, rho from exact edge-set equality (the model).
@@ -1002,6 +1010,8 @@ class DataConfig:
             feature_normalization=str(raw.get("feature_normalization", "none")),
             label_input_hops=int(raw.get("label_input_hops", 0)),
             label_input_loss_fraction=float(raw.get("label_input_loss_fraction", 0.5)),
+            metapath_feature_hops=int(raw.get("metapath_feature_hops", 0)),
+            metapath_feature_cache=str(raw.get("metapath_feature_cache", "")),
             fact_layer=str(raw.get("fact_layer", "tied")),
             path_sampler=str(raw.get("path_sampler", "walk")),
             resample_paths=raw.get("resample_paths", True),
@@ -1166,6 +1176,10 @@ class DataConfig:
             raise ValueError(f"data.training_mode must be one of {TRAINING_MODES}, got {mode!r}.")
         if self.label_input_hops and mode != "full_batch":
             raise ValueError("data.label_input_hops is implemented for the full-batch trainer only.")
+        if self.metapath_feature_hops not in (0, 1, 2, 3):
+            raise ValueError(f"data.metapath_feature_hops must be 0, 1, 2 or 3, got {self.metapath_feature_hops}.")
+        if self.metapath_feature_hops and (task_type != "node_classification" or mode != "full_batch"):
+            raise ValueError("data.metapath_feature_hops is implemented for full-batch node classification only.")
         if not 0.0 < self.label_input_loss_fraction < 1.0:
             raise ValueError("data.label_input_loss_fraction must be in (0, 1), got "
                              f"{self.label_input_loss_fraction}.")
@@ -1492,12 +1506,28 @@ class ModelConfig:
     # F4 `encoder_layers`: 2 adds a shared Linear(d, d)-LayerNorm-GELU after the per-type input layer,
     # before the encoder dropout (1 = current).
     encoder_layers: int = 1
+    # Win-plan card MPF (read only when data.metapath_feature_hops > 0): each meta-path block gets
+    # its own Linear(w, d) (after `metapath_feature_input_dropout` on the block), the blocks are fused
+    # ("mean", or "attention" = SeHGNN's semantic transformer over the blocks, residual gamma at 0,
+    # then the mean), then LayerNorm-GELU-Dropout(`metapath_feature_dropout`); the result is added to
+    # the target nodes' h0 and, with `metapath_feature_to_classifier`, also concatenated to the
+    # classifier input. WISP and the sheaf diffusion are unchanged.
+    metapath_feature_fusion: str = "mean"
+    metapath_feature_to_classifier: bool = False
+    metapath_feature_dropout: float = 0.5
+    metapath_feature_input_dropout: float = 0.0
 
     def __post_init__(self) -> None:
         for name, lower in (("sheaf_channels", 1), ("classifier_layers", 2), ("encoder_layers", 1)):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < lower:
                 raise ValueError(f"model.{name} must be an integer >= {lower}, got {value!r}.")
+        if self.metapath_feature_fusion not in ("mean", "attention"):
+            raise ValueError("model.metapath_feature_fusion must be 'mean' or 'attention', got "
+                             f"{self.metapath_feature_fusion!r}.")
+        for name in ("metapath_feature_dropout", "metapath_feature_input_dropout"):
+            if not 0.0 <= getattr(self, name) < 1.0:
+                raise ValueError(f"model.{name} must be in [0, 1), got {getattr(self, name)}.")
         if self.encoder_layers > 2:
             raise ValueError(f"model.encoder_layers must be 1 or 2, got {self.encoder_layers}.")
         if self.d % self.sheaf_channels:
@@ -1619,6 +1649,10 @@ class ModelConfig:
             sheaf_channels=raw.get("sheaf_channels", 1),
             classifier_layers=raw.get("classifier_layers", 2),
             encoder_layers=raw.get("encoder_layers", 1),
+            metapath_feature_fusion=str(raw.get("metapath_feature_fusion", "mean")),
+            metapath_feature_to_classifier=bool(raw.get("metapath_feature_to_classifier", False)),
+            metapath_feature_dropout=float(raw.get("metapath_feature_dropout", 0.5)),
+            metapath_feature_input_dropout=float(raw.get("metapath_feature_input_dropout", 0.0)),
         )
 
 
@@ -1886,6 +1920,12 @@ CAPACITY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "sheaf_channels"), 1),
     (("model", "classifier_layers"), 2),
     (("model", "encoder_layers"), 1),
+    (("data", "metapath_feature_hops"), 0),  # win-plan card MPF
+    (("data", "metapath_feature_cache"), ""),
+    (("model", "metapath_feature_fusion"), "mean"),
+    (("model", "metapath_feature_to_classifier"), False),
+    (("model", "metapath_feature_dropout"), 0.5),
+    (("model", "metapath_feature_input_dropout"), 0.0),
 )
 FULL_BATCH_NC_ONLY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = REGULARISATION_PACK_KEYS[1:]
 
