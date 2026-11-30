@@ -33,7 +33,7 @@ Test values are reported, not used for selection. Each model selects its epoch o
 H2S-NN reference values: ACM 93.52±0.29, DBLP 94.29±0.22, IMDB 66.27±0.35.
 
 **PSHGCN ACM, seed 0 collapses.** It predicts one class: val Macro-F1 0.178, best epoch 0, stopped at epoch 100.
-- The other 4 seeds give 93.70±0.63, still above H2S-NN... no: 93.70 is 0.18 above 93.52, so H2S-NN is **below** on those 4 seeds.
+- The other 4 seeds give 93.70±0.63, which is 0.18 above H2S-NN's 93.52.
 - A per-epoch diagnostic on seed 0 (`PUB/diag/diag_epochs.py`, job 9636212, outputs in `PUB/t4/diag/out/`) shows training diverging from epoch 7: val loss jumps to 7.9 at epoch 10, then settles at the uniform-prediction loss (≈1.099).
 - The loss is finite throughout, so the harness NaN guard never fires.
 - I also ran seed 0 with the model kept in eval mode after epoch 0, which is what upstream effectively does (see below). It still collapses (val Macro-F1 0.20).
