@@ -1701,6 +1701,19 @@ class OptimConfig:
     # theta_ema <- beta theta_ema + (1 - beta) theta; evaluation, selection and the best checkpoint
     # use theta_ema. 0 (default) = off.
     ema_decay: float = 0.0
+    # Win-plan card NCL (full-batch NC trainer only; training loss only, the logged val/test loss stays
+    # plain CE/BCE; every default = off = bit-identical). Single-label: `label_smoothing` (CE) and
+    # `nc_loss` ce | focal (gamma `focal_gamma`). Multi-label: `multilabel_loss` bce | bce_posweight
+    # (pos_weight = (neg/pos on the training labels) ** `posweight_power`) | focal (binary, `focal_gamma`)
+    # | asl (asymmetric loss: `asl_gamma_neg`, `asl_gamma_pos`, probability margin `asl_clip`).
+    label_smoothing: float = 0.0
+    nc_loss: str = "ce"
+    focal_gamma: float = 2.0
+    multilabel_loss: str = "bce"
+    posweight_power: float = 1.0
+    asl_gamma_neg: float = 4.0
+    asl_gamma_pos: float = 0.0
+    asl_clip: float = 0.05
 
     def __post_init__(self) -> None:
         if not self.scalar_lr_scale > 0.0:
@@ -1709,6 +1722,19 @@ class OptimConfig:
             )
         if not 0.0 <= self.ema_decay < 1.0:
             raise ValueError(f"optim.ema_decay must be in [0, 1), got {self.ema_decay}.")
+        if not 0.0 <= self.label_smoothing < 1.0:
+            raise ValueError(f"optim.label_smoothing must be in [0, 1), got {self.label_smoothing}.")
+        if self.nc_loss not in ("ce", "focal"):
+            raise ValueError(f"optim.nc_loss must be ce or focal, got {self.nc_loss!r}.")
+        if self.nc_loss == "focal" and self.label_smoothing > 0.0:
+            raise ValueError("optim.label_smoothing is read by nc_loss ce only.")
+        if self.multilabel_loss not in ("bce", "bce_posweight", "focal", "asl"):
+            raise ValueError(f"optim.multilabel_loss must be bce, bce_posweight, focal or asl, "
+                             f"got {self.multilabel_loss!r}.")
+        if not (self.focal_gamma >= 0.0 and self.asl_gamma_neg >= 0.0 and self.asl_gamma_pos >= 0.0):
+            raise ValueError("optim.focal_gamma, asl_gamma_neg and asl_gamma_pos must be >= 0.")
+        if not 0.0 <= self.asl_clip < 1.0:
+            raise ValueError(f"optim.asl_clip must be in [0, 1), got {self.asl_clip}.")
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "OptimConfig":
@@ -1721,6 +1747,14 @@ class OptimConfig:
             grad_clip=float(raw.get("grad_clip", 0.0)),
             scalar_lr_scale=float(raw.get("scalar_lr_scale", 10.0)),
             ema_decay=float(raw.get("ema_decay", 0.0)),
+            label_smoothing=float(raw.get("label_smoothing", 0.0)),
+            nc_loss=str(raw.get("nc_loss", "ce")),
+            focal_gamma=float(raw.get("focal_gamma", 2.0)),
+            multilabel_loss=str(raw.get("multilabel_loss", "bce")),
+            posweight_power=float(raw.get("posweight_power", 1.0)),
+            asl_gamma_neg=float(raw.get("asl_gamma_neg", 4.0)),
+            asl_gamma_pos=float(raw.get("asl_gamma_pos", 0.0)),
+            asl_clip=float(raw.get("asl_clip", 0.05)),
         )
 
 
@@ -1887,13 +1921,25 @@ CAPACITY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "classifier_layers"), 2),
     (("model", "encoder_layers"), 1),
 )
-FULL_BATCH_NC_ONLY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = REGULARISATION_PACK_KEYS[1:]
+#: Win-plan card NCL loss options with their off values (full-batch NC trainer only; stripped from
+#: fingerprints like the pack).
+NC_LOSS_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
+    (("optim", "label_smoothing"), 0.0),
+    (("optim", "nc_loss"), "ce"),
+    (("optim", "focal_gamma"), 2.0),
+    (("optim", "multilabel_loss"), "bce"),
+    (("optim", "posweight_power"), 1.0),
+    (("optim", "asl_gamma_neg"), 4.0),
+    (("optim", "asl_gamma_pos"), 0.0),
+    (("optim", "asl_clip"), 0.05),
+)
+FULL_BATCH_NC_ONLY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = REGULARISATION_PACK_KEYS[1:] + NC_LOSS_KEYS
 
 
 def pack_setting(cfg: Any, path: tuple[str, ...]) -> Any:
     """The value of the card-23 key `path` in `cfg`; its off value when `cfg` does not carry it (a
     stand-in configuration of a unit test)."""
-    off = dict(REGULARISATION_PACK_KEYS)[path]
+    off = dict(REGULARISATION_PACK_KEYS + NC_LOSS_KEYS)[path]
     value = cfg
     for name in path:
         value = getattr(value, name, None)
@@ -1913,7 +1959,7 @@ def reject_full_batch_nc_options(cfg: "TrainConfig", trainer: str) -> None:
     on = [".".join(path) for path, off in FULL_BATCH_NC_ONLY_KEYS if pack_setting(cfg, path) != off]
     if on:
         offs = ", ".join(".".join(path) + f": {off}" for path, off in FULL_BATCH_NC_ONLY_KEYS)
-        raise ValueError(f"{', '.join(on)} (card 23 C4-C6) belong to the full-batch node-classification "
+        raise ValueError(f"{', '.join(on)} (card 23 C4-C6, win-plan NCL) belong to the full-batch node-classification "
                          f"trainer only; {trainer} refuses them (leave them at {offs}).")
 
 
@@ -1922,7 +1968,7 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
     values: the view the tuning fingerprints hash, so a configuration without the pack keeps its
     `b0f13fb` fingerprint (existing sweeps resume unchanged). A key set to another value stays."""
     out = dict(payload)
-    for path, off in REGULARISATION_PACK_KEYS + CAPACITY_KEYS:
+    for path, off in REGULARISATION_PACK_KEYS + CAPACITY_KEYS + NC_LOSS_KEYS:
         *sections, key = path
         parent: Any = out
         for name in sections:

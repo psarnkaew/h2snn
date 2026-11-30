@@ -269,7 +269,7 @@ class Trainer:
         if data.label_input is not None:  # card D: label trick (input / loss split of the training set)
             data, loss_mask = self._label_trick_split(data)
         output = self.model(data, epoch=epoch)
-        loss, metrics = self._compute_metrics(output, data, loss_mask, epoch)
+        loss, metrics = self._compute_metrics(output, data, loss_mask, epoch, training=True)
         check_finite_loss(loss, epoch)  # spec v1.16 K5: a non-finite loss fails the run
         loss.backward()
         if self.cfg.optim.grad_clip > 0:  # spec v1.15 §6: no clipping by default
@@ -386,10 +386,13 @@ class Trainer:
         data: PreparedH2SData,
         target_mask: torch.Tensor,
         epoch: int = -1,
+        training: bool = False,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         logits = output.logits[target_mask]
         labels = data.target_y[target_mask]
-        if data.is_multilabel:
+        if training and self._custom_loss(data.is_multilabel):  # win-plan card NCL (training loss only)
+            classification_loss = self._train_loss(logits, labels, data)
+        elif data.is_multilabel:
             classification_loss = nn.functional.binary_cross_entropy_with_logits(
                 logits,
                 labels.float(),
@@ -410,6 +413,57 @@ class Trainer:
             "cls_loss": float(classification_loss.item()),
         }
         return total_loss, metrics
+
+
+    def _custom_loss(self, multilabel: bool) -> bool:
+        """Card NCL: True when a loss option for this target kind is set (else the code above, unchanged).
+        An option for the other target kind raises."""
+        optim = self.cfg.optim
+        single = (float(pack_setting(self.cfg, ("optim", "label_smoothing"))) != 0.0
+                  or pack_setting(self.cfg, ("optim", "nc_loss")) != "ce")
+        multi = pack_setting(self.cfg, ("optim", "multilabel_loss")) != "bce"
+        if multilabel and single:
+            raise ValueError("optim.label_smoothing / optim.nc_loss are for single-label targets; "
+                             "use optim.multilabel_loss for this multi-label task.")
+        if not multilabel and multi:
+            raise ValueError(f"optim.multilabel_loss {optim.multilabel_loss!r} is for multi-label targets only.")
+        return multi if multilabel else single
+
+    def _pos_weight(self, data: PreparedH2SData, like: torch.Tensor) -> torch.Tensor:
+        """Card NCL bce_posweight: per class (neg / pos) on all training labels, ** posweight_power."""
+        if getattr(self, "_pos_weight_cache", None) is None:
+            y = data.target_y[data.target_train_mask].float()
+            pos = y.sum(0)
+            neg = y.shape[0] - pos
+            self._pos_weight_cache = (neg / pos.clamp_min(1.0)).clamp_min(1e-6) ** self.cfg.optim.posweight_power
+        return self._pos_weight_cache.to(dtype=like.dtype, device=like.device)
+
+    def _train_loss(self, logits: torch.Tensor, labels: torch.Tensor, data: PreparedH2SData) -> torch.Tensor:
+        """Card NCL training losses (style of card J6); each a mean over targets (x classes)."""
+        optim = self.cfg.optim
+        if not data.is_multilabel:
+            if optim.nc_loss == "ce":
+                return nn.functional.cross_entropy(logits, labels, label_smoothing=optim.label_smoothing)
+            # focal: mean of -(1 - p_y)^gamma log p_y
+            log_p = nn.functional.log_softmax(logits, dim=-1).gather(-1, labels.view(-1, 1)).squeeze(-1)
+            return (-((1.0 - log_p.exp()) ** optim.focal_gamma) * log_p).mean()
+        y = labels.float()
+        kind = optim.multilabel_loss
+        if kind == "bce_posweight":
+            return nn.functional.binary_cross_entropy_with_logits(
+                logits, y, pos_weight=self._pos_weight(data, logits))
+        if kind == "focal":  # binary focal: BCE * (1 - p_t)^gamma
+            bce = nn.functional.binary_cross_entropy_with_logits(logits, y, reduction="none")
+            p = torch.sigmoid(logits)
+            p_t = p * y + (1.0 - p) * (1.0 - y)
+            return (bce * (1.0 - p_t) ** optim.focal_gamma).mean()
+        # asl (Ridnik et al. 2021): positives (1-p)^g+ log p; negatives p_m^g- log(1 - p_m), p_m = max(p - m, 0)
+        eps = 1e-8
+        p = torch.sigmoid(logits)
+        p_m = (p - optim.asl_clip).clamp(min=0.0) if optim.asl_clip > 0 else p
+        loss_pos = y * (1.0 - p) ** optim.asl_gamma_pos * torch.log(p.clamp(min=eps))
+        loss_neg = (1.0 - y) * p_m ** optim.asl_gamma_neg * torch.log((1.0 - p_m).clamp(min=eps))
+        return -(loss_pos + loss_neg).mean()
 
 
 class _LogitsOnly:
