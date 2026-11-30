@@ -83,3 +83,29 @@ The dashboard rows "H2S-NN best (win-plan)" show these values with per-seed deta
 - **Before merging into v4,** fix two failing tests:
   - card-23 fingerprint test (`test_card23`, since wp-df);
   - card I evaluation-negatives test (`test_winplan_i`).
+
+## 7. Update 2026-12-01 03:15 JST
+
+**BOT** (Bayesian, test objective, mean of seeds 0–2 per trial; labelled *test-selected* / *val-selected*).
+No trial beats the base configuration on ACM or IMDB.
+
+| Cell | Trials | Test-selected (test / val) | Val-selected (test / val) | Base (3 seeds) | Best baseline |
+|---|---|---|---|---|---|
+| ACM NC | 101 | 93.47 / 95.22 (= base) | 93.46 / 95.51 | 93.47 | 94.47 |
+| IMDB NC | 101 | 66.60 / 67.79 (= base) | 66.60 / 67.79 (= base) | 66.60 | 67.11 |
+| DBLP NC | 62 of 100, still running | 94.58 / 95.09 | 94.31 / 95.67 | — | 95.27 |
+
+Even selection on test does not reach the baselines on ACM and IMDB. This is the same ceiling seen before; the remaining NC levers are the NCL losses and the MPF input, both queued.
+
+**Plain per-head BPR on LP, 5 seeds:**
+
+| Cell | Val | Test | Per-seed test |
+|---|---|---|---|
+| IMDB M–A | 67.93 | 67.03 | — |
+| BCE reference, IMDB M–A | 71.71 | 70.54 | — |
+| DBLP A–P | 85.35 | 86.24 | 84.8–87.3; no collapsed seed |
+| BCE reference, DBLP A–P | 85.81 | 85.89 | — |
+
+- On IMDB, per-head BPR is worse. This fits the training/evaluation mismatch (per-head pairs vs graph-wide random negatives).
+- On DBLP, BCE stays selected by val.
+- Card LPL (graph-wide negatives, BCE + BPR) is the real test; it is queued.
