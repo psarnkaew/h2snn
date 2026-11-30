@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from src.configs.config import TrainConfig
+from src.configs.config import TrainConfig, link_path_seed
 from src.data.data_layout import LP_DERIVED_DIR, lp_root
 from src.data.fact_layer import (
     FactLayer,
@@ -1247,8 +1247,9 @@ def build_link_prediction_dataset(config: TrainConfig) -> PreparedLinkPredData:
     relation_tuples = tuple(relation_tuples[r] for r in fact_layer.kept)
 
     # Path cells on the message graph `edge_index`, which holds training positives only.
+    # (win-plan card LPS: seed `data.path_seed` when set, else `seed`)
     face_groups = build_link_path_groups(config, fact_layer, edge_index, edge_type, node_type,
-                                         node_slices, seed=config.seed)
+                                         node_slices, seed=link_path_seed(config))
     held_out_edge_index = torch.cat([val_pos_edge_index, test_pos_edge_index], dim=1)
     held_out_relation = target_original_ids[
         torch.cat([val_pos_edge_relation, test_pos_edge_relation])

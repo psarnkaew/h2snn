@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import time
 from collections import deque
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.configs.config import TrainConfig, reject_full_batch_nc_options
+from src.configs.config import (EVAL_DRAW_SEED_STRIDE, TrainConfig, link_path_seed, pack_setting,
+                                reject_full_batch_nc_options)
 from src.data.link_pred_structures import PreparedLinkPredData
 from src.models.h2snn_model import H2SNN
 from src.utils.checkpointer import Checkpointer
@@ -42,8 +44,10 @@ class LinkPredictionTrainer:
         logger: ExperimentLogger,
         checkpointer: Checkpointer,
     ) -> None:
-        # card 23 C4-C5 refused; C6 (`checkpoint_smoothing`) implemented here (win-plan card C3)
-        reject_full_batch_nc_options(cfg, "LinkPredictionTrainer", allowed=(("checkpoint_smoothing",),))
+        # card 23 C5 refused; C6 (`checkpoint_smoothing`) implemented here (win-plan card C3), C4
+        # (`data.eval_draws`) too (win-plan card LPS)
+        reject_full_batch_nc_options(cfg, "LinkPredictionTrainer",
+                                     allowed=(("checkpoint_smoothing",), ("data", "eval_draws")))
         self.model = model
         self.optimizer = optimizer
         self.scheduler = scheduler
@@ -66,6 +70,13 @@ class LinkPredictionTrainer:
         self.lp_loss = str(getattr(cfg.data, "lp_loss", "bce"))
         self.lp_margin = float(getattr(cfg.data, "lp_margin", 1.0))
         self._hard_walk: tuple | None = None
+        # Win-plan card LPS (off by default): K evaluation draws; draw 0 is the data's evaluation draw (seed
+        # `link_path_seed`), draws k >= 1 (seed `link_path_seed + EVAL_DRAW_SEED_STRIDE * k`) are built once
+        # in `fit`; validation and test read the mean of the K draws' edge probabilities.
+        self.eval_draws = int(pack_setting(cfg, ("data", "eval_draws")))
+        self._extra_eval_draws: tuple[PreparedLinkPredData, ...] = ()
+        self._eval_warm_starts: dict[int, tuple] = {}
+        self.eval_seconds: list[float] = []  # LPS: wall seconds of each epoch's evaluation (val + test)
 
     def smoothed_score(self, val_metrics: dict[str, float]) -> float:
         """C3: the mean of the checkpoint metric over this epoch and the w - 1 before it (fewer at the
@@ -75,9 +86,9 @@ class LinkPredictionTrainer:
 
     def training_draw(self, data: PreparedLinkPredData, prepared_data: PreparedLinkPredData,
                       epoch: int) -> PreparedLinkPredData:
-        """Data for one training epoch: the evaluation draw (seed `cfg.seed`) or, with
-        `data.resample_paths`, a fresh draw on the message graph with seed `cfg.seed +
-        epoch` (plan §9.2). WISP draws run on the device copy (card 14); the DFS cells of the
+        """Data for one training epoch: the evaluation draw (seed `link_path_seed`: `cfg.seed` unless
+        `data.path_seed` is set, win-plan card LPS) or, with `data.resample_paths`, a fresh draw on the
+        message graph with seed `link_path_seed + epoch` (plan §9.2). WISP draws run on the device copy (card 14); the DFS cells of the
         baseline bundles are built on the CPU copy and moved."""
         if not self.cfg.data.resample_paths:
             return prepared_data
@@ -88,9 +99,75 @@ class LinkPredictionTrainer:
         source = prepared_data if self.cfg.data.path_source == "wisp" else data
         groups = build_link_path_groups(self.cfg, data.fact_layer, source.edge_index,
                                         source.edge_type, source.node_type, data.node_slices,
-                                        seed=self.cfg.seed + epoch)
+                                        seed=link_path_seed(self.cfg) + epoch)
         return replace(prepared_data,
                        face_groups=tuple(group.to(self.device) for group in groups))
+
+    def build_eval_draws(self, data: PreparedLinkPredData, prepared_data: PreparedLinkPredData) -> None:
+        """Win-plan card LPS: evaluation draws k = 1..K-1 (seed `link_path_seed + EVAL_DRAW_SEED_STRIDE * k`,
+        as card 23 C4), built once where the training draws are built and moved to the device. Nothing
+        is built with K = 1."""
+        from dataclasses import replace
+
+        from src.data.link_prediction_dataset import build_link_path_groups
+
+        source = prepared_data if self.cfg.data.path_source == "wisp" else data
+        draws = []
+        for k in range(1, self.eval_draws):
+            groups = build_link_path_groups(self.cfg, data.fact_layer, source.edge_index,
+                                            source.edge_type, source.node_type, data.node_slices,
+                                            seed=link_path_seed(self.cfg) + EVAL_DRAW_SEED_STRIDE * k)
+            draws.append(replace(prepared_data,
+                                 face_groups=tuple(group.to(self.device) for group in groups)))
+        self._extra_eval_draws = tuple(draws)
+
+    def averaged_scorer(self, prepared_data: PreparedLinkPredData):
+        """LPS: one evaluation encode per draw (draw 0 = `prepared_data`), each warm-started from its own
+        last solution; returns `score(edge_index, relation)`, the logit of the mean of the K draws'
+        edge probabilities (log mean sigmoid - log mean sigmoid(-s), stable), so the loss and the
+        rank metrics read the mean."""
+        import math
+
+        self.model.eval()
+        model = self.model
+        representations = []
+        with torch.no_grad():
+            for k, draw in enumerate((prepared_data, *self._extra_eval_draws)):
+                model._warm_start, model._warm_start_key = self._eval_warm_starts.get(k, (None, ()))
+                encoded = model.encode(
+                    x=draw.x, node_type=draw.node_type, edge_index=draw.edge_index,
+                    edge_type=draw.edge_type, face_groups=draw.face_groups,
+                    num_nodes=draw.num_nodes, epoch=-1)
+                self._eval_warm_starts[k] = (model._warm_start, model._warm_start_key)
+                representations.append(encoded.representation)
+        log_k = math.log(len(representations))
+
+        def score(edge_index: torch.Tensor, relation: torch.Tensor) -> torch.Tensor:
+            with torch.no_grad():
+                scores = torch.stack([model.link_readout(  # type: ignore[misc]
+                    node_representation=rep, edge_label_index=edge_index, edge_relation=relation)
+                    for rep in representations])
+                log_p = torch.logsumexp(F.logsigmoid(scores), dim=0) - log_k
+                log_q = torch.logsumexp(F.logsigmoid(-scores), dim=0) - log_k
+                return log_p - log_q
+
+        return score
+
+    def _eval_averaged(self, data: PreparedLinkPredData) -> tuple[dict[str, float], dict[str, object]]:
+        """LPS: validation and test metrics of one epoch from the K-draw mean (K encodes per epoch)."""
+        from src.utils.misc import lp_test_set_metrics
+
+        score = self.averaged_scorer(data)
+        pos, neg = data.val_pos_edge_index, data.val_neg_edge_index
+        pos_scores, neg_scores = score(pos, data.val_pos_edge_relation), score(neg, data.val_neg_edge_relation)
+        scores = torch.cat([pos_scores, neg_scores])
+        labels = torch.cat([torch.ones_like(pos_scores), torch.zeros_like(neg_scores)])
+        loss = float(self.criterion(scores, labels).item())
+        computed = compute_link_prediction_metrics(pos_scores, neg_scores, pos_edge_index=pos,
+                                                   neg_edge_index=neg)
+        val_metrics = {"loss": loss, "link_loss": loss,
+                       **{name: float(computed.get(name, 0.0)) for name in LINK_PREDICTION_METRIC_NAMES}}
+        return val_metrics, lp_test_set_metrics(score, data)
 
     def fit(
         self,
@@ -111,11 +188,19 @@ class LinkPredictionTrainer:
         bad_epochs = 0
         if getattr(data, "fact_layer", None) is not None:
             self.logger.info("fact layer: %s", data.fact_layer.summary())
+        if self.eval_draws > 1:  # win-plan card LPS
+            self.build_eval_draws(data, prepared_data)
         for epoch in range(self.cfg.epochs):
             train_metrics = self._train_epoch(self.training_draw(data, prepared_data, epoch),
                                               epoch)
-            val_metrics = self._eval_epoch(prepared_data, "val", epoch)
-            test_metrics = self._eval_test_sets(prepared_data)
+            if self._extra_eval_draws:  # LPS: the mean of the K draws' edge probabilities
+                eval_start = time.perf_counter()
+                val_metrics, test_metrics = self._eval_averaged(prepared_data)
+            else:
+                eval_start = time.perf_counter()
+                val_metrics = self._eval_epoch(prepared_data, "val", epoch)
+                test_metrics = self._eval_test_sets(prepared_data)
+            self.eval_seconds.append(time.perf_counter() - eval_start)
 
             self.logger.log(epoch, train_metrics, val_metrics, test_metrics)
             self.checkpointer.save(
@@ -178,6 +263,10 @@ class LinkPredictionTrainer:
                 )
                 break
 
+        if self.eval_seconds:  # LPS: log only (no metric file changes)
+            self.logger.info("evaluation seconds per epoch (val + test, K = %d draws): mean %.3f over %d epochs",
+                             self.eval_draws, sum(self.eval_seconds) / len(self.eval_seconds),
+                             len(self.eval_seconds))
         if self._best_test_metrics is not None:
             self.logger.info(
                 "Best epoch %d | test (2-hop, random) auroc: %s, %s | mrr: %s, %s",

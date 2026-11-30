@@ -484,8 +484,8 @@ class OtherTrainersRefuseTests(unittest.TestCase):
                  ("mutag", GraphClassificationTrainer))
         for name, trainer in cases:
             for key, value in (("eval_draws", 2), ("ema_decay", 0.9), ("checkpoint_smoothing", 3)):
-                if trainer is LinkPredictionTrainer and key == "checkpoint_smoothing":
-                    continue  # win-plan card C3: the LP trainer implements it (tests/test_winplan_c.py)
+                if trainer is LinkPredictionTrainer and key in ("checkpoint_smoothing", "eval_draws"):
+                    continue  # win-plan cards C3 / LPS: the LP trainer implements them (tests/test_winplan_*.py)
                 with self.subTest(name=name, key=key), self.assertRaisesRegex(ValueError, "card 23"):
                     build(name, trainer, **{key: value})
         cfg = TrainConfig.from_dict({"data": {"eval_draws": 2}})

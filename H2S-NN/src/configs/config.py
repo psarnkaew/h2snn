@@ -892,6 +892,11 @@ class DataConfig:
     # (seed `seed`), draw k >= 1 has seed `seed + EVAL_DRAW_SEED_STRIDE * k`; validation and test
     # read the mean of the K forwards' probabilities. 1 (default) = the single evaluation draw.
     eval_draws: int = 1
+    # Win-plan card LPS (transductive LP trainer only; off = None = `seed`): the seed of every WISP
+    # path draw of the LP pipeline -- the evaluation draw (seed `path_seed`) and the training draws
+    # (`path_seed + epoch`). Weight init, dropout and negatives keep `seed`. `eval_draws` K > 1 is
+    # also read by the LP trainer (draw k >= 1: `path_seed + EVAL_DRAW_SEED_STRIDE * k`).
+    path_seed: int | None = None
     # Part MB (MB4): training mode ("" = the dataset's, `default_training_mode`), batch size B
     # (mini-batch only; tuned in MINIBATCH_BATCH_SIZES on H2GB NC), epoch = `epoch_targets`
     # training targets (0 = MINIBATCH_EPOCH_TARGETS), evaluation every `eval_period` epochs
@@ -961,6 +966,8 @@ class DataConfig:
                 f"data.overlap_sampling must be a boolean, got {self.overlap_sampling!r}.")
         if isinstance(self.eval_draws, bool) or not isinstance(self.eval_draws, int) or self.eval_draws < 1:
             raise ValueError(f"data.eval_draws must be an integer >= 1, got {self.eval_draws!r}.")
+        if self.path_seed is not None and (isinstance(self.path_seed, bool) or not isinstance(self.path_seed, int)):
+            raise ValueError(f"data.path_seed must be an integer or null, got {self.path_seed!r}.")
         # path_source: schemas with r >= 1 is the fixed-literature-schema row (spec v1.19 §6; card
         # Part O O3): the tuned `full` configuration with only the path source changed, so its
         # tuned l_max is carried along (not read by the schema draw) and r is the row's walk
@@ -1011,6 +1018,7 @@ class DataConfig:
             overlap_sampling=raw.get("overlap_sampling", True),
             # Not cast with int(): 2.9 or `true` must fail validation.
             eval_draws=raw.get("eval_draws", 1),
+            path_seed=raw.get("path_seed"),  # win-plan card LPS; not cast (validated above)
             training_mode=str(raw.get("training_mode", "")),
             batch_size=int(raw.get("batch_size", 0)),
             epoch_targets=int(raw.get("epoch_targets", 0)),
@@ -1828,6 +1836,8 @@ WINPLAN_C_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     # win-plan card I (LP head options)
     (("data", "hard_neg_fraction"), 0.0), (("data", "lp_loss"), "bce"), (("data", "lp_margin"), 1.0),
     (("data", "link_endpoint_projection"), "shared"),
+    # win-plan card LPS (the LP path seed; transductive LP only, as the card I keys)
+    (("data", "path_seed"), None),
 )
 #: Win-plan card I: the LP head options with their off values (refused off the transductive LP trainer).
 WINPLAN_I_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = WINPLAN_C_KEYS[1:]
@@ -1848,6 +1858,13 @@ def pack_setting(cfg: Any, path: tuple[str, ...]) -> Any:
 def regularisation_pack_keys_set(cfg: "TrainConfig") -> tuple[str, ...]:
     """The card-23 keys `cfg` sets to a value other than off (dotted names); empty = the pack is off."""
     return tuple(".".join(path) for path, off in REGULARISATION_PACK_KEYS if pack_setting(cfg, path) != off)
+
+
+def link_path_seed(cfg: Any) -> int:
+    """Win-plan card LPS: the seed of the LP evaluation WISP draw (`data.path_seed`, or `seed` when unset);
+    training draw e has seed `link_path_seed(cfg) + e`."""
+    path_seed = getattr(getattr(cfg, "data", None), "path_seed", None)
+    return int(cfg.seed if path_seed is None else path_seed)
 
 
 def reject_full_batch_nc_options(cfg: "TrainConfig", trainer: str,

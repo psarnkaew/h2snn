@@ -135,6 +135,8 @@ def build_experiment_components(
     Checkpointer,
     Trainer | LinkPredictionTrainer | GraphClassificationTrainer,
 ]:
+    if cfg.data.path_seed is not None and cfg.task_type != "link_prediction":  # win-plan card LPS
+        raise ValueError("data.path_seed is read by the transductive LP pipeline only.")
     if cfg.task_type == "graph_classification":
         fold = build_graph_classification_dataset(cfg)
         model = build_graph_classification_model(cfg, fold.dims)
@@ -169,7 +171,7 @@ def build_experiment_components(
 
         if cfg.data.decoder_type == "pair_mlp" or any(getattr(cfg.data, path[-1]) != off
                                                       for path, off in WINPLAN_I_KEYS):
-            raise ValueError("The win-plan card I LP head options are not supported on the large LP tasks.")
+            raise ValueError("The win-plan card I / LPS LP options are not supported on the large LP tasks.")
         logger = build_logger(cfg)
         checkpointer = _checkpointer(cfg)
         trainer_large = LargeLinkTrainer(model, optimizer, cfg, logger, checkpointer)
