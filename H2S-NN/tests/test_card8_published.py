@@ -289,6 +289,11 @@ class PublishedRunnerTests(unittest.TestCase):
         self.assertIn(("pshgcn", "imdb"), cells)
         self.assertIn(("gcn", "mag-year"), cells)
         self.assertEqual([u.seed for u in runner.seed_units([0, 1, 2, 3, 4])], [0, 1, 2, 3, 4])
+        # win-plan PUB: --rerun_filled selects a filled cell at its published config; off by default
+        with mock.patch.object(sys, "argv", ["x", "--task", "node_classification"]):
+            self.assertFalse(runner.parse_args().rerun_filled)
+        rerun = runner.published_cells("node_classification", ["sehgnn"], ["acm"], rerun_filled=True)
+        self.assertEqual([(c.model, c.dataset) for c in rerun], [("sehgnn", "acm")])
 
 
 if __name__ == "__main__":

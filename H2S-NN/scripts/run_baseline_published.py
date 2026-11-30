@@ -117,11 +117,15 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Report which cells carry published parameters, then exit.",
     )
+    # win-plan PUB (2026-12-01): opt-in re-run of filled cells at their published config; default unchanged
+    parser.add_argument("--rerun_filled", action="store_true",
+                        help="Also run cells listed in configs/baselines/paper_filled_cells.tsv (normally skipped "
+                        "because Table 1 copies their paper number) at their published configuration.")
     return parser.parse_args()
 
 
-def published_cells(task: str, models: list[str], datasets: list[str]) -> list[Cell]:
-    """Cells whose authors published settings for this exact dataset."""
+def published_cells(task: str, models: list[str], datasets: list[str], *, rerun_filled: bool = False) -> list[Cell]:
+    """Cells whose authors published settings for this exact dataset (filled cells only with ``rerun_filled``)."""
 
     known_models = [spec.name for spec in models_for_task(task)]
     chosen_models = known_models if models == ["all"] else models
@@ -132,7 +136,7 @@ def published_cells(task: str, models: list[str], datasets: list[str]) -> list[C
         for dataset in chosen_datasets:
             if unsupported_reason(model, task, dataset):
                 continue
-            if (task, dataset, model) in filled_cells():  # card 8 C0: a filled cell is never run
+            if not rerun_filled and (task, dataset, model) in filled_cells():  # card 8 C0: a filled cell is never run
                 continue
             if get_adapter(model).published_params(task, dataset) is None:
                 continue
@@ -153,7 +157,7 @@ def main() -> None:
 
     if args.dry_run and (args.final_seeds is None or len(args.final_seeds) != 1):  # card 10 A3.2: probe lines only
         raise SystemExit("--dry_run is for fit-check probe lines: use it with exactly one seed in --final_seeds.")
-    cells = published_cells(args.task, args.models, args.datasets)
+    cells = published_cells(args.task, args.models, args.datasets, rerun_filled=args.rerun_filled)
     if not cells:
         raise SystemExit(
             "No published cells selected. These authors published dataset-specific "
