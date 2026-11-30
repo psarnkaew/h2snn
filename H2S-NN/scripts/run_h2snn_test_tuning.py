@@ -51,6 +51,7 @@ VAL_MEAN = "val_macro_f1_mean3"
 TRIAL_SEEDS: tuple[int, ...] = (0, 1, 2)
 RUN_CAP = 100
 RESULTS_NAME = "results_bot.jsonl"
+BRAKE_FAILURES = 6  # agents stop when a cell has this many failed sweep trials and no successful one
 SELECTIONS = ("test-selected", "val-selected")
 
 # Author-approved space (2026-11-30, amended the same day: d adds 16 and 32, lr from 1e-5).
@@ -275,6 +276,11 @@ def cmd_agent(args: argparse.Namespace) -> None:
     import wandb  # type: ignore[import-not-found]
 
     def objective() -> None:
+        rows = [r for r in read_results(args.out) if r.get("source") == "sweep"]
+        if sum(bool(r.get("failed")) for r in rows) >= BRAKE_FAILURES and not any(not r.get("failed") for r in rows):
+            # a systematic failure must not use up the sweep's run_cap: stop this agent before it takes a run
+            print(f"brake: {BRAKE_FAILURES}+ failed sweep trials and no success in {args.out}; agent stops", flush=True)
+            os._exit(3)
         with wandb.init(project=sweep["wandb_project"], tags=["bot", "test-selected"]) as run:
             params = dict(run.config)
             trial_id = f"t_{run.id}"
