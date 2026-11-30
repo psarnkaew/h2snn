@@ -34,6 +34,7 @@ class TypeSpecificNodeEncoder(nn.Module):
         type_num_nodes: tuple[int, ...] | None = None,
         type_offsets: tuple[int, ...] | None = None,
         input_dropout: float = 0.0,
+        num_layers: int = 1,
     ) -> None:
         super().__init__()
         if not 0.0 <= float(input_dropout) < 1.0:
@@ -91,6 +92,14 @@ class TypeSpecificNodeEncoder(nn.Module):
         self.type_embeddings = nn.Embedding(num_node_types, hidden_dim)
         self.activation = nn.GELU()
         self.dropout = nn.Dropout(dropout)
+        # Win-plan card F4 (`model.encoder_layers: 2`): one shared Linear(d, d)-LayerNorm-GELU after the
+        # per-type layer, before the dropout. Not created at 1 (the default; no RNG drawn).
+        self.second_layer: nn.Sequential | None = None
+        if num_layers == 2:
+            self.second_layer = nn.Sequential(nn.Linear(hidden_dim, hidden_dim), nn.LayerNorm(hidden_dim),
+                                              nn.GELU())
+        elif num_layers != 1:
+            raise ValueError(f"num_layers must be 1 or 2, got {num_layers}.")
 
     def forward(self, x: torch.Tensor, node_type: torch.Tensor,
                 global_node_id: torch.Tensor | None = None) -> torch.Tensor:
@@ -123,4 +132,6 @@ class TypeSpecificNodeEncoder(nn.Module):
                 encoded = self.identity_embeddings[node_type_id](local_index).to(x.dtype)
             encoded = encoded + self.type_embeddings.weight[node_type_id]
             hidden[mask] = self.activation(encoded)
+        if self.second_layer is not None:
+            hidden = self.second_layer(hidden)
         return self.dropout(hidden)

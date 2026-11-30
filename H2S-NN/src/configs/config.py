@@ -1482,8 +1482,28 @@ class ModelConfig:
     # log_weight_range_stop raise (StopConditionError), as T_max does. Fixed, never tuned.
     tau_stop: float = 50.0
     log_weight_range_stop: float = 30.0
+    # Win-plan card F (capacity; all off by default = bit-identical to fe25277):
+    # F2 `sheaf_channels` k: k independent stalk blocks of width d / k, each with its own TD-1 maps
+    # (block-diagonal maps), solved as k decoupled anchored systems with the shared tau and cell
+    # weights; x* is their concatenation. 1 = the current model (one block).
+    sheaf_channels: int = 1
+    # F3 `classifier_layers`: Linear layers of the NC head (2 = Linear-GELU-Dropout-Linear, current).
+    classifier_layers: int = 2
+    # F4 `encoder_layers`: 2 adds a shared Linear(d, d)-LayerNorm-GELU after the per-type input layer,
+    # before the encoder dropout (1 = current).
+    encoder_layers: int = 1
 
     def __post_init__(self) -> None:
+        for name, lower in (("sheaf_channels", 1), ("classifier_layers", 2), ("encoder_layers", 1)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < lower:
+                raise ValueError(f"model.{name} must be an integer >= {lower}, got {value!r}.")
+        if self.encoder_layers > 2:
+            raise ValueError(f"model.encoder_layers must be 1 or 2, got {self.encoder_layers}.")
+        if self.d % self.sheaf_channels:
+            raise ValueError(f"model.sheaf_channels={self.sheaf_channels} must divide d={self.d}.")
+        if self.sheaf_channels > 1 and not 2 <= self.map_rank <= self.d // self.sheaf_channels:
+            raise ValueError(f"model.map_rank must be <= d / sheaf_channels, got {self.map_rank}.")
         if self.graph_pooling not in GRAPH_POOLINGS:
             raise ValueError(
                 f"model.graph_pooling must be one of {GRAPH_POOLINGS}, got {self.graph_pooling!r}.")
@@ -1595,6 +1615,10 @@ class ModelConfig:
             solver_max_iterations=raw.get("solver_max_iterations", 100),
             tau_stop=float(raw.get("tau_stop", 50.0)),
             log_weight_range_stop=float(raw.get("log_weight_range_stop", 30.0)),
+            # Not cast with int() (win-plan card F): 2.5 must fail validation.
+            sheaf_channels=raw.get("sheaf_channels", 1),
+            classifier_layers=raw.get("classifier_layers", 2),
+            encoder_layers=raw.get("encoder_layers", 1),
         )
 
 
@@ -1857,6 +1881,12 @@ REGULARISATION_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("optim", "ema_decay"), 0.0),
     (("checkpoint_smoothing",), 1),
 )
+#: Win-plan card F capacity options with their off values: stripped from fingerprints like the pack.
+CAPACITY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
+    (("model", "sheaf_channels"), 1),
+    (("model", "classifier_layers"), 2),
+    (("model", "encoder_layers"), 1),
+)
 FULL_BATCH_NC_ONLY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = REGULARISATION_PACK_KEYS[1:]
 
 
@@ -1892,7 +1922,7 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
     values: the view the tuning fingerprints hash, so a configuration without the pack keeps its
     `b0f13fb` fingerprint (existing sweeps resume unchanged). A key set to another value stays."""
     out = dict(payload)
-    for path, off in REGULARISATION_PACK_KEYS:
+    for path, off in REGULARISATION_PACK_KEYS + CAPACITY_KEYS:
         *sections, key = path
         parent: Any = out
         for name in sections:
