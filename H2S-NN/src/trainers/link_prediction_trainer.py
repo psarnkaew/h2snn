@@ -65,6 +65,10 @@ class LinkPredictionTrainer:
         self.hard_neg_fraction = float(getattr(cfg.data, "hard_neg_fraction", 0.0))
         self.lp_loss = str(getattr(cfg.data, "lp_loss", "bce"))
         self.lp_margin = float(getattr(cfg.data, "lp_margin", 1.0))
+        # Win-plan card LPL (off by default): bce_bpr weight and the pairwise term's negatives.
+        self.lp_pair_weight = float(getattr(cfg.data, "lp_pair_weight", 1.0))
+        self.lp_pair_negatives = str(getattr(cfg.data, "lp_pair_negatives", "own"))
+        self._train_pos_keys: tuple | None = None
         self._hard_walk: tuple | None = None
 
     def smoothed_score(self, val_metrics: dict[str, float]) -> float:
@@ -259,11 +263,52 @@ class LinkPredictionTrainer:
 
     def _pairwise_loss(self, pos_scores: torch.Tensor, neg_scores: torch.Tensor) -> torch.Tensor:
         """I3: BPR (-log sigmoid(s+ - s-)) or margin (max(0, m - s+ + s-)) over each positive's own
-        negatives (`neg_sampling_ratio` per positive)."""
+        negatives (`neg_sampling_ratio` per positive). LPL: bce_bpr uses the BPR form here."""
         diff = pos_scores.unsqueeze(1) - neg_scores.view(pos_scores.size(0), -1)
-        if self.lp_loss == "bpr":
+        if self.lp_loss in ("bpr", "bce_bpr"):
             return -F.logsigmoid(diff).mean()
         return F.relu(self.lp_margin - diff).mean()
+
+    def global_pair_negatives(self, data: PreparedLinkPredData, count: int, epoch: int) -> torch.Tensor:
+        """LPL: `count` (head, tail) pairs drawn uniformly over head-type x tail-type nodes of the target
+        relation, as the random-negative evaluation draws pairs across the whole graph; a pair that is a
+        training positive (either direction for a same-type relation) is redrawn. Only training positives
+        are excluded: validation / test positives are never read. Seed run seed + epoch (+ offset);
+        `neg_sampling_mode: fixed` reuses the epoch-0 draw as the HGB negatives do."""
+        if self._train_pos_keys is None:
+            pos = data.train_pos_edge_index.detach().cpu()
+            n = int(data.num_nodes)
+            keys = pos[0] * n + pos[1]
+            if int(data.src_node_offset) == int(data.dst_node_offset):  # same-type relation
+                keys = torch.cat([keys, pos[1] * n + pos[0]])
+            self._train_pos_keys = (torch.unique(keys), n)
+        keys, n = self._train_pos_keys
+        epoch_for_seed = epoch if data.neg_sampling_mode == "resample_each_epoch" else 0
+        generator = torch.Generator().manual_seed(int(data.run_seed) + epoch_for_seed + 5_555_557)
+        h0, nh = int(data.src_node_offset), int(data.num_src_nodes)
+        t0, nt = int(data.dst_node_offset), int(data.num_dst_nodes)
+        heads = torch.randint(h0, h0 + nh, (count,), generator=generator)
+        tails = torch.randint(t0, t0 + nt, (count,), generator=generator)
+        for _ in range(1000):
+            hit = torch.nonzero(torch.isin(heads * n + tails, keys)).flatten()
+            if hit.numel() == 0:
+                break
+            heads[hit] = torch.randint(h0, h0 + nh, (hit.numel(),), generator=generator)
+            tails[hit] = torch.randint(t0, t0 + nt, (hit.numel(),), generator=generator)
+        else:
+            raise ValueError("LPL global negatives: could not avoid the training positives.")
+        return torch.stack([heads, tails]).to(data.train_pos_edge_index.device)
+
+    def link_loss(self, scores: torch.Tensor, labels: torch.Tensor, pos_scores: torch.Tensor,
+                  neg_scores: torch.Tensor, pair_neg_scores: torch.Tensor | None) -> torch.Tensor:
+        """Training link loss: BCE (default), the I3 pairwise loss, or LPL bce_bpr = BCE on
+        (pos, neg) + lp_pair_weight x BPR of each positive against its `pair_neg_scores`."""
+        if self.lp_loss == "bce":
+            return self.criterion(scores, labels)
+        if self.lp_loss == "bce_bpr":
+            return self.criterion(scores, labels) + self.lp_pair_weight * self._pairwise_loss(
+                pos_scores, pair_neg_scores)
+        return self._pairwise_loss(pos_scores, neg_scores)
 
     def _compute(
         self,
@@ -274,6 +319,7 @@ class LinkPredictionTrainer:
         neg_edge_relation: torch.Tensor,
         epoch: int,
         pairwise: bool = False,
+        pair_neg_edge_index: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor, torch.Tensor]:
         # Message graph and path cells: `data.edge_index` / `data.face_groups`, built from
         # training positives only (src/data/link_prediction_dataset.py).
@@ -295,8 +341,16 @@ class LinkPredictionTrainer:
         )
         pos_scores, neg_scores = scores.split([pos_edge_index.size(1), neg_edge_index.size(1)])
         labels = torch.cat([torch.ones_like(pos_scores), torch.zeros_like(neg_scores)])
-        link_loss = (self._pairwise_loss(pos_scores, neg_scores) if pairwise  # win-plan card I3
-                     else self.criterion(scores, labels))
+        if pair_neg_edge_index is not None:  # win-plan card LPL bce_bpr: the BPR term's negatives
+            pair_neg_scores = self.model.link_readout(  # type: ignore[misc]
+                node_representation=encoded.representation,
+                edge_label_index=pair_neg_edge_index,
+                edge_relation=pos_edge_relation[:1].expand(pair_neg_edge_index.size(1)),
+            )
+            link_loss = self.link_loss(scores, labels, pos_scores, neg_scores, pair_neg_scores)
+        else:
+            link_loss = (self._pairwise_loss(pos_scores, neg_scores) if pairwise  # win-plan card I3
+                         else self.criterion(scores, labels))
 
         total_loss = link_loss
 
@@ -330,14 +384,22 @@ class LinkPredictionTrainer:
         pos_edge_index, pos_edge_relation = data.train_pos_edge_index, data.train_pos_edge_relation
         batch = self.cfg.data.link_batch_size
         ratio = max(1, neg_edge_index.size(1) // max(1, pos_edge_index.size(1)))
+        pair_source = None  # LPL: the negatives of the pairwise term (None = today's)
+        if self.lp_pair_negatives == "global" and self.lp_loss != "bce":
+            pair_source = self.global_pair_negatives(data, ratio * pos_edge_index.size(1), epoch)
+            if self.lp_loss != "bce_bpr":  # bpr / margin: the global pairs replace the own negatives
+                neg_edge_index, pair_source = pair_source, None
         pos_order = torch.randperm(pos_edge_index.size(1), device=pos_edge_index.device)
         neg_order = torch.randperm(neg_edge_index.size(1), device=neg_edge_index.device)
         num_batches = max(1, -(-pos_edge_index.size(1) // batch))
-        pairwise = self.lp_loss != "bce"  # I3: each positive with its own `ratio` negatives
-        if pairwise:
+        mixed = self.lp_loss == "bce_bpr"  # LPL: BCE batches as today + a BPR term
+        if mixed and pair_source is None:
+            pair_source = neg_edge_index
+        pairwise = self.lp_loss not in ("bce", "bce_bpr")  # I3: each positive with its own `ratio` negatives
+        if pairwise or mixed:
             if len(set(pos_edge_relation.tolist())) > 1 or neg_edge_index.size(1) != ratio * pos_edge_index.size(1):
-                raise ValueError("data.lp_loss bpr / margin needs one target relation (positive i owns "
-                                 "negatives i * ratio .. i * ratio + ratio - 1).")
+                raise ValueError("data.lp_loss bpr / margin / bce_bpr needs one target relation (positive i "
+                                 "owns negatives i * ratio .. i * ratio + ratio - 1).")
             offsets = torch.arange(ratio, device=pos_order.device)
         loss_sum, link_loss_sum, rows = 0.0, 0.0, 0
         pos_parts, neg_parts, pos_index_parts, neg_index_parts = [], [], [], []
@@ -346,10 +408,11 @@ class LinkPredictionTrainer:
             n = neg_order[step * batch * ratio:(step + 1) * batch * ratio]
             if pairwise:
                 n = (p.unsqueeze(1) * ratio + offsets).flatten()
+            pair_neg = pair_source[:, (p.unsqueeze(1) * ratio + offsets).flatten()] if mixed else None
             self.optimizer.zero_grad()
             loss, step_metrics, pos_scores, neg_scores = self._compute(
                 data, pos_edge_index[:, p], neg_edge_index[:, n], pos_edge_relation[p],
-                neg_edge_relation[n], epoch, pairwise=pairwise)
+                neg_edge_relation[n], epoch, pairwise=pairwise, pair_neg_edge_index=pair_neg)
             check_finite_loss(loss, epoch)  # spec v1.16 K5
             loss.backward()
             if self.cfg.optim.grad_clip > 0:

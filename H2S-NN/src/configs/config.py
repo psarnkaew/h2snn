@@ -916,6 +916,12 @@ class DataConfig:
     hard_neg_fraction: float = 0.0
     lp_loss: str = "bce"
     lp_margin: float = 1.0
+    # Win-plan card LPL (off by default): `lp_loss: bce_bpr` = BCE (today's negatives) + lp_pair_weight x BPR;
+    # `lp_pair_negatives: global` gives the pairwise term (bpr, margin, bce_bpr) `neg_sampling_ratio`
+    # negatives per positive drawn uniformly over (head-type, tail-type) pairs of the target relation,
+    # training positives excluded, redrawn every epoch (`own` = today's tail corruptions of the same head).
+    lp_pair_weight: float = 1.0
+    lp_pair_negatives: str = "own"
     link_endpoint_projection: str = "shared"
     # Positive links per optimizer step (spec v1.15 §6, J5: HGB's LP default 8,192; not tuned).
     # For H2S-NN one step is one solve on the whole message graph.
@@ -1022,6 +1028,8 @@ class DataConfig:
             hard_neg_fraction=float(raw.get("hard_neg_fraction", 0.0)),
             lp_loss=str(raw.get("lp_loss", "bce")),
             lp_margin=float(raw.get("lp_margin", 1.0)),
+            lp_pair_weight=float(raw.get("lp_pair_weight", 1.0)),
+            lp_pair_negatives=str(raw.get("lp_pair_negatives", "own")),
             link_endpoint_projection=str(raw.get("link_endpoint_projection", "shared")),
             link_val_ratio=float(raw.get("link_val_ratio", 0.09)),
             link_test_ratio=float(raw.get("link_test_ratio", 0.10)),
@@ -1215,8 +1223,16 @@ class DataConfig:
                 raise ValueError("Unsupported data.decoder_type.")
             if not 0.0 <= self.hard_neg_fraction <= 1.0:
                 raise ValueError("data.hard_neg_fraction must be in [0, 1].")
-            if self.lp_loss not in {"bce", "bpr", "margin"}:
-                raise ValueError("data.lp_loss must be one of bce, bpr, margin.")
+            if self.lp_loss not in {"bce", "bpr", "margin", "bce_bpr"}:  # bce_bpr: win-plan card LPL
+                raise ValueError("data.lp_loss must be one of bce, bpr, margin, bce_bpr.")
+            if self.lp_pair_negatives not in {"own", "global"}:
+                raise ValueError("data.lp_pair_negatives must be own or global.")
+            if self.lp_pair_negatives == "global" and self.lp_loss == "bce":
+                raise ValueError("data.lp_pair_negatives global needs a pairwise data.lp_loss.")
+            if self.lp_pair_weight != 1.0 and self.lp_loss != "bce_bpr":
+                raise ValueError("data.lp_pair_weight is used by data.lp_loss bce_bpr only.")
+            if self.lp_pair_weight < 0.0:
+                raise ValueError("data.lp_pair_weight must be >= 0.")
             if self.link_endpoint_projection not in {"shared", "role"}:
                 raise ValueError("data.link_endpoint_projection must be shared or role.")
             if self.link_batch_size < 1:
@@ -1828,6 +1844,8 @@ WINPLAN_C_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     # win-plan card I (LP head options)
     (("data", "hard_neg_fraction"), 0.0), (("data", "lp_loss"), "bce"), (("data", "lp_margin"), 1.0),
     (("data", "link_endpoint_projection"), "shared"),
+    # win-plan card LPL (LP training loss)
+    (("data", "lp_pair_weight"), 1.0), (("data", "lp_pair_negatives"), "own"),
 )
 #: Win-plan card I: the LP head options with their off values (refused off the transductive LP trainer).
 WINPLAN_I_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = WINPLAN_C_KEYS[1:]
