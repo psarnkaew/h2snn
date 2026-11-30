@@ -152,3 +152,44 @@ On all three NC cells the test-selected search stays below the baselines.
 - Round 2 on DBLP is queued as job 9635992:
   - E: BCE + 0.5·BPR, per-head negatives;
   - F: BCE + 0.25·BPR, graph-wide negatives.
+
+## 9. Update 2026-12-01 09:00 JST
+
+### PUB: baselines re-run under our protocol
+These are the copied (published-number) baselines that beat H2S-NN on ACM/DBLP/IMDB NC.
+- **How:** run at the authors' published configs, 5 seeds.
+- **Where:** branch wp-pub 3b198a5 (opt-in `--rerun_filled`); report `docs/winplan_report_PUB.md` (2b2a302).
+
+| Dataset | Model | Published | Re-run (ours) | H2S-NN | H2S-NN vs re-run |
+|---|---|---|---|---|---|
+| ACM | H2SGNN | 94.47 | 92.80 ± 0.90 | 93.52 | above |
+| ACM | PSHGCN | 94.35 | 78.36 ± 34.29 (93.70 on 4 seeds; seed 0 collapses) | 93.52 | above on 5 seeds; −0.18 on 4 seeds |
+| ACM | SeHGNN | 94.05 | 93.13 ± 0.41 | 93.52 | above |
+| ACM | Hetero²Net | 94.01 | 91.92 ± 0.79 | 93.52 | above |
+| DBLP | PSHGCN | 95.27 | 94.32 ± 0.28 | 94.29 | tie |
+| DBLP | H2SGNN | 95.19 | 94.87 ± 0.47 | 94.29 | −0.58 |
+| DBLP | SeHGNN | 95.06 | 94.58 ± 0.70 | 94.29 | −0.29 |
+| DBLP | HiNormer | 94.57 | 93.73 ± 0.41 | 94.29 | above |
+| IMDB | SeHGNN | 67.11 | 67.56 ± 0.39 | 66.27 (66.64 with NCL) | −0.9 to −1.3 |
+
+**What it shows:**
+- Most published numbers drop by 0.3–2.1 under our protocol.
+- **Protocol differences:**
+  - their splits reshuffle train/val per seed, and Hetero²Net uses a 60/20/20 split;
+  - they select on val loss;
+  - upstream PSHGCN/H2SGNN train without dropout after epoch 0;
+  - SeHGNN's patience is 30 in the yaml vs a default of 50.
+- **SeHGNN on IMDB** is above its paper number; it uses label propagation as input.
+- **Decisions for the author:**
+  - use the re-run numbers in Table 1 for these cells;
+  - whether PSHGCN ACM seed 0 counts.
+
+### NCL IMDB (5 seeds)
+
+| Variant | Val | Test |
+|---|---|---|
+| pos-weighted BCE, power 0.5 | **68.81** (base 68.20) | 66.64 |
+| pos-weighted BCE, power 1 | 68.45 | 65.95 |
+
+- **New IMDB val-best:** pos-weighted BCE, power 0.5.
+- ACM and DBLP have no NCL gain.
