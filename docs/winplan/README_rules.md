@@ -37,7 +37,7 @@ Toolkit: `/mnt/data/peeradon/h2snn-analysis/winplan_2026-11-29/bin/`. On TSUBAME
    - use `$WP/<CARD>/…` in paths, for example `fe2527744a22260ca2d5728a2f1ba3867ac37e3e $WP/C/experiments/x/best_test_metrics.json python scripts/train_h2snn.py --config $WP/C/configs/x.yaml`;
    - configs pushed from the lab have their `output_dir` rewritten automatically.
 4. **`ssh t4 'bash $W/winplan/bin/wp_submit.sh <CARD> $W/winplan/<CARD>/t4_list.txt <TASKS> <H_RT>'`.** It submits a gpu_1 array; task t runs lines t, t+TASKS, … in order. GPU: one H100 94 GB.
-   - **Limits per card:** at most 16 tasks running or queued at a time; `h_rt` ≤ 12:00:00.
+   - **Limits per card:** no task cap (author, 2026-11-30: use TSUBAME fully); `h_rt` ≤ 12:00:00. Pack short runs to save points.
    - Several short runs may share one task in parallel (`cmd1 & cmd2 & wait` on one line) if the memory allows.
 5. **`bash bin/t4_pull.sh <CARD>`.** It copies results back to `<CARD>/t4/`, without checkpoints, and scrubs TSUBAME paths and ids. Read `qstat` only through ssh, and never print the group, login or paths in your reports.
 6. Runs on TSUBAME use the same code checkouts as on the lab. Say in the report which runs ran where, with the GPU type.
