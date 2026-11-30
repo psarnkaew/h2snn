@@ -27,12 +27,14 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from typing import Callable
 
 import torch
 import torch.nn as nn
 
-from src.configs.config import EVAL_BATCH_TARGETS, TrainConfig, reject_full_batch_nc_options
+from src.configs.config import (EVAL_BATCH_TARGETS, EVAL_DRAW_SEED_STRIDE, TrainConfig, pack_setting,
+                                reject_full_batch_nc_options)
 from src.data.scopes import build_scope_batch
 from src.data.structures import PreparedH2SData
 from src.data.wisp_sampler import AnchorCells, build_wisp_anchor_cells
@@ -103,7 +105,8 @@ class TrainingOrder:
 class MiniBatchNodeTrainer:
     def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, cfg: TrainConfig,
                  logger: ExperimentLogger, checkpointer: Checkpointer) -> None:
-        reject_full_batch_nc_options(cfg, "MiniBatchNodeTrainer")  # card 23 C4-C6
+        # card 23 C4-C6; win-plan card JE: data.eval_draws is supported here
+        reject_full_batch_nc_options(cfg, "MiniBatchNodeTrainer", allowed=(("data", "eval_draws"),))
         self.model = model
         self.optimizer = optimizer
         self.cfg = cfg
@@ -113,6 +116,10 @@ class MiniBatchNodeTrainer:
         self._best_test_metrics: dict[str, float] | None = None
         self._best_epoch = -1
         self._evaluation_cells: AnchorCells | None = None
+        # win-plan card JE: K evaluation draws (1 = the single draw above, unchanged); draws k >= 1
+        # (seed `cfg.seed + EVAL_DRAW_SEED_STRIDE * k`, as card 23 C4) are built once and cached.
+        self.eval_draws = int(pack_setting(cfg, ("data", "eval_draws")))
+        self._extra_evaluation_cells: dict[int, AnchorCells] = {}
         self.steps_taken = 0
         self.options = cfg.minibatch_trainer  # win-plan card J (defaults = off)
         self._scheduler = None
@@ -248,12 +255,17 @@ class MiniBatchNodeTrainer:
                                                  self.cfg.seed)
         return self._evaluation_cells
 
-    def evaluate(self, eval_graph: PreparedH2SData, split_mask: torch.Tensor,
-                 batch_size: int = EVAL_BATCH_TARGETS
-                 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(target ids, logits, labels) of the whole split, in batches of `batch_size`."""
-        targets = eval_graph.target_indices[split_mask]
-        cells = self.evaluation_cells(eval_graph)
+    def extra_evaluation_cells(self, eval_graph: PreparedH2SData, k: int) -> AnchorCells:
+        """Card JE: evaluation draw k >= 1 (seed `cfg.seed + EVAL_DRAW_SEED_STRIDE * k`, as card 23 C4) for
+        every validation and test target; built once per run."""
+        if k not in self._extra_evaluation_cells:
+            mask = eval_graph.target_val_mask | eval_graph.target_test_mask
+            self._extra_evaluation_cells[k] = self._cells(
+                eval_graph, eval_graph.target_indices[mask], self.cfg.seed + EVAL_DRAW_SEED_STRIDE * k)
+        return self._extra_evaluation_cells[k]
+
+    def _forward_split(self, eval_graph: PreparedH2SData, targets: torch.Tensor, cells: AnchorCells,
+                       batch_size: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         self.model.eval()
         ids, logits, labels = [], [], []
         with torch.no_grad():
@@ -264,6 +276,32 @@ class MiniBatchNodeTrainer:
                 labels.append(batch.target_y)
                 ids.append(part)
         return torch.cat(ids).cpu(), torch.cat(logits).cpu(), torch.cat(labels).cpu()
+
+    def evaluate(self, eval_graph: PreparedH2SData, split_mask: torch.Tensor,
+                 batch_size: int = EVAL_BATCH_TARGETS
+                 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(target ids, logits, labels) of the whole split, in batches of `batch_size`. Card JE: with
+        `data.eval_draws` K > 1, the logits are those of the mean of the K draws' probabilities (log p;
+        logit p for multi-label), as card 23 C4; the draws are evaluated one after the other."""
+        targets = eval_graph.target_indices[split_mask]
+        ids, logits, labels = self._forward_split(eval_graph, targets, self.evaluation_cells(eval_graph),
+                                                  batch_size)
+        if self.eval_draws == 1:
+            return ids, logits, labels
+        multilabel = eval_graph.is_multilabel
+
+        def probabilities(x: torch.Tensor) -> torch.Tensor:
+            return torch.sigmoid(x) if multilabel else torch.softmax(x, dim=-1)
+
+        total = probabilities(logits)
+        for k in range(1, self.eval_draws):
+            _, logits_k, _ = self._forward_split(eval_graph, targets,
+                                                 self.extra_evaluation_cells(eval_graph, k), batch_size)
+            total = total + probabilities(logits_k)
+        mean = total / self.eval_draws
+        if multilabel:
+            return ids, torch.logit(mean, eps=1e-7), labels
+        return ids, mean.clamp_min(torch.finfo(mean.dtype).tiny).log(), labels
 
     def evaluate_split(self, eval_graph: PreparedH2SData, split_mask: torch.Tensor) -> dict:
         _, logits, labels = self.evaluate(eval_graph, split_mask)
@@ -316,7 +354,10 @@ class MiniBatchNodeTrainer:
                 continue
             if self.options.log_solver_stats:
                 train_metrics.update(self._solver_summary())
+            started = time.perf_counter()
             subset_metrics = self.evaluate_split(eval_graph, subset_mask)  # no test pass (B1a)
+            if self.eval_draws > 1:  # card JE: logging only
+                train_metrics["eval_seconds"] = time.perf_counter() - started
             self.logger.log(epoch, train_metrics, subset_metrics, {})
             self.checkpointer.save(model=self.model, optimizer=self.optimizer, epoch=epoch,
                                    tag="last", metrics=subset_metrics, metadata={"val": "b1a_subset"})
@@ -361,8 +402,11 @@ class MiniBatchNodeTrainer:
                 continue
             if self.options.log_solver_stats:
                 train_metrics.update(self._solver_summary())
+            started = time.perf_counter()
             val_metrics = self.evaluate_split(eval_graph, eval_graph.target_val_mask)
             test_metrics = self.evaluate_split(eval_graph, eval_graph.target_test_mask)
+            if self.eval_draws > 1:  # card JE: logging only
+                train_metrics["eval_seconds"] = time.perf_counter() - started
             self.logger.log(epoch, train_metrics, val_metrics, test_metrics)
             self.checkpointer.save(model=self.model, optimizer=self.optimizer, epoch=epoch,
                                    tag="last", metrics=val_metrics, metadata={"test": test_metrics})

@@ -484,6 +484,8 @@ class OtherTrainersRefuseTests(unittest.TestCase):
                  ("mutag", GraphClassificationTrainer))
         for name, trainer in cases:
             for key, value in (("eval_draws", 2), ("ema_decay", 0.9), ("checkpoint_smoothing", 3)):
+                if key == "eval_draws" and trainer is MiniBatchNodeTrainer:
+                    continue  # win-plan card JE: the mini-batch NC trainer supports eval_draws
                 with self.subTest(name=name, key=key), self.assertRaisesRegex(ValueError, "card 23"):
                     build(name, trainer, **{key: value})
         cfg = TrainConfig.from_dict({"data": {"eval_draws": 2}})

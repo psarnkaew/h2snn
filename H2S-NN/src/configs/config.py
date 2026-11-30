@@ -1886,10 +1886,14 @@ def regularisation_pack_keys_set(cfg: "TrainConfig") -> tuple[str, ...]:
     return tuple(".".join(path) for path, off in REGULARISATION_PACK_KEYS if pack_setting(cfg, path) != off)
 
 
-def reject_full_batch_nc_options(cfg: "TrainConfig", trainer: str) -> None:
+def reject_full_batch_nc_options(cfg: "TrainConfig", trainer: str,
+                                 allowed: tuple[tuple[str, ...], ...] = ()) -> None:
     """Card 23: C4-C6 (`data.eval_draws`, `optim.ema_decay`, `checkpoint_smoothing`) exist in the full-batch
-    NC trainer only; `trainer` (any other) raises if one of them is set to a value other than off."""
-    on = [".".join(path) for path, off in FULL_BATCH_NC_ONLY_KEYS if pack_setting(cfg, path) != off]
+    NC trainer only; `trainer` (any other) raises if one of them is set to a value other than off. Keys in
+    `allowed` are supported by `trainer` itself (win-plan card JE: `data.eval_draws` in the mini-batch NC
+    trainer)."""
+    on = [".".join(path) for path, off in FULL_BATCH_NC_ONLY_KEYS
+          if path not in allowed and pack_setting(cfg, path) != off]
     if on:
         offs = ", ".join(".".join(path) + f": {off}" for path, off in FULL_BATCH_NC_ONLY_KEYS)
         raise ValueError(f"{', '.join(on)} (card 23 C4-C6) belong to the full-batch node-classification "
