@@ -117,3 +117,38 @@ Even selection on test does not reach the baselines on ACM and IMDB. This is the
   - IMDB 68.18 vs 68.20 (tie).
 - **Why:** the new branch overfits (train acc 0.99 by epoch 20); heavy dropout only brings it back to a tie.
 - **Not used for selection:** on IMDB its test was higher (66.82 vs 66.27) but still below SeHGNN's 67.11.
+
+## 8. Update 2026-12-01 08:10 JST
+
+**BOT DBLP finished** (101 trials, 91 ok):
+- test-selected: 94.85 test / 94.77 val (3 seeds);
+- val-selected: 94.31 test / 95.67 val;
+- best baseline: PSHGCN 95.27.
+
+On all three NC cells the test-selected search stays below the baselines.
+
+**NCL phase 1** (NC losses; 3-seed val mean against the same base seeds 0–2):
+
+| Cell | Base val (seeds 0–2) | Best variant | Variant val | Variant test |
+|---|---|---|---|---|
+| ACM | 95.11 | focal γ1 | 95.12 (tie) | 93.17 |
+| DBLP | 95.71 | none beats the base | — | — |
+| IMDB | 68.72 | pos-weighted BCE, power 1 | **69.37** | 66.41 |
+| IMDB | 68.72 | pos-weighted BCE, power 0.5 | 68.95 | 66.76 |
+
+- IMDB seeds 3–4 are queued as job 9635991.
+
+**LPL** (LP loss, 5 seeds; BCE reference DBLP val 85.81 / test 85.89 / min seed 83.6):
+
+| Cell | Best variant | Val | Test | Min seed | Best baseline |
+|---|---|---|---|---|---|
+| DBLP A–P | D: BCE + 0.5·BPR, graph-wide negatives | **87.05** | 86.64 | 85.7 | NSD 87.65 |
+| DBLP A–P | A: BCE + BPR, per-head negatives | 86.75 | 86.55 | 86.2 | NSD 87.65 |
+| IMDB M–A | D | 71.95 | 70.64 | — | PSHGCN 78.86 |
+
+- **DBLP:** BCE + BPR raises val by +1.2 and test by +0.75, and removes the collapsed seed. It is still −1.0 from NSD.
+- **IMDB:** about the same as BCE, so no gain.
+- **Pure BPR with graph-wide negatives (B, B5)** is worse on DBLP.
+- Round 2 on DBLP is queued as job 9635992:
+  - E: BCE + 0.5·BPR, per-head negatives;
+  - F: BCE + 0.25·BPR, graph-wide negatives.
