@@ -109,3 +109,11 @@ Even selection on test does not reach the baselines on ACM and IMDB. This is the
 - On IMDB, per-head BPR is worse. This fits the training/evaluation mismatch (per-head pairs vs graph-wide random negatives).
 - On DBLP, BCE stays selected by val.
 - Card LPL (graph-wide negatives, BCE + BPR) is the real test; it is queued.
+
+**MPF** (SeHGNN-style meta-path feature input; report `docs/winplan_report_MPF.md` on wp-mpf, 1f0b41f): **not adopted.**
+- **5-seed val:**
+  - ACM 95.27 vs base 95.26 (tie);
+  - DBLP 94.85 vs 95.38;
+  - IMDB 68.18 vs 68.20 (tie).
+- **Why:** the new branch overfits (train acc 0.99 by epoch 20); heavy dropout only brings it back to a tie.
+- **Not used for selection:** on IMDB its test was higher (66.82 vs 66.27) but still below SeHGNN's 67.11.

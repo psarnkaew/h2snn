@@ -23,7 +23,7 @@
 |---|---|---|---|---|
 | BOT (Bayesian, test objective, ACM/IMDB/DBLP NC) | wp-bot @ 937f742 | 9627242 (ACM), 9627243 (IMDB), 9627244 (DBLP) | — | `t4_pull.sh BOT`; `python scripts/summarize_h2snn_test_tuning.py BOT/t4/experiments/{acm,dblp,imdb}` (wp-bot checkout); then 5-seed finals of test-selected and val-selected: `run_h2snn_test_tuning.py final --out $WP/BOT/experiments/<cell> --select test-selected` / `val-selected`. Label results as such. |
 | NCL (NC losses) | wp-ncl @ 046d584 | 9628361, suite 9628362 | `NCL/STATE.txt` | 3-seed val means vs base → best 2 per cell on seeds 3–4 (`make_ncl.py 3,4 …`) → report |
-| MPF (meta-path feature input, NC) | wp-mpf @ 3e6a473 | 9628283 (5-seed confirmation) | `MPF/STATUS.txt` | 5-seed val mean vs base (ACM 95.26, DBLP 95.38, IMDB 68.20) → report |
+| MPF (meta-path feature input, NC) | wp-mpf @ 3e6a473 | done | report 1f0b41f | not adopted (ties or worse on val) |
 | LPL (LP loss BCE+BPR, graph-wide negatives) | wp-lpl @ 5dae3c2 | 9629485 | `LPL/STATUS.txt` | 5-seed val mean + min seed vs I0 / C1 / plain BPR → report with paper paragraph |
 | IC (plain BPR, DBLP/IMDB LP seeds 1–4) | wp-i @ 7d2b110 | 9628282 | — | reference for LPL |
 
