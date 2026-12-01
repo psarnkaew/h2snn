@@ -46,4 +46,5 @@
 | 9645528 | BOT round 2: IMDB test-objective sweep with NCL loss dims (`$WP/BOT/experiments/imdb_ncl`) | wp-botncl 86bf94c | smoke-check `imdb_ncl/base.log`; then 5-seed finals with `run_h2snn_test_tuning.py final --out $WP/BOT/experiments/imdb_ncl --select test-selected` and `--select val-selected` (run lists in `BOT/`) |
 | 9645529 | BOT round-1 5-seed finals, ACM and DBLP (test- and val-selected) | wp-bot 937f742 | pull BOT, then `summarize_h2snn_test_tuning.py` |
 | 9645516 | LPL round 3: DBLP LP, BCE + λ·BPR with graph-wide negatives, λ 0.1 and 0.15 (5 seeds each) | wp-lpl 5dae3c2 | compare with F (λ 0.25: val 87.41, test 87.12, min 86.8) and NSD 87.65 |
-| (pending) | PUB phase 3: the 24 remaining P cells on ACM/DBLP/IMDB NC | wp-pub (b1d4e44 and later) | the agent is submitting; see `PUB/STATE.txt` |
+| 9645514 | PUB phase 3: 15 P cells at published or HGB-transcribed configs, 5 seeds (GCN/GAT/R-GCN/HAN ×3; HiNormer IMDB; Hetero²Net DBLP/IMDB) | wp-pub b1d4e44 | pull PUB; extend `aggregate.py` (config source; tuned cells); `summary.json`; then `bin/dash_winplan.py` + dashboard upload |
+| 9645515 | PUB phase 3: 6 P cells tuned with 100 trials + 5 seeds (ChebNetII ACM/DBLP, NSD ×3, HiNormer ACM) | wp-pub b1d4e44 | if a sweep hits 12 h, resubmit that line with `--resume`. MAGNN ×3 = N/A (preprocessing not wired). |
