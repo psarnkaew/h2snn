@@ -414,3 +414,25 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - `qdel 9605876` (3 tasks) and `9605877` (2 tasks): the v3b tuning of ogbn-mag, OAG-CS, OAG-Eng, H-Pokec NC and H-Pokec U–U LP.
   - `t4_auto.py` now has `H2SNN_HOLD = True`, which also holds the `cells_h2snn*` lists (backup `t4_auto.py.bak_h2snn_hold`). The sweep state is kept, so the lists can resume.
   - Dry run: IDLE. Only the running baseline legs remain; they finish their current leg.
+
+**2026-12-01 21:10: holds released, every runnable cell submitted** (author: "fill every gpu_1; run what was held where the bug is fixed; say what is still broken").
+- **The driver was down.** `t4_auto_driver.sh` was not running; it died with an earlier session, so nothing had been auto-submitted since. It is restarted with `nohup setsid` and logs to `$OPS/t4_auto_driver.log`. The reserve is now 300 points (was 0/60), to keep points for the win-plan v4 re-tune; backup `t4_auto_driver.sh.bak_1201`.
+- **`t4_auto.py`** (backups `.bak_release1201`, `.bak_labmove1201`):
+  - `H2SNN_FIRST = False` and `H2SNN_HOLD = False`.
+  - `cells_tuning_b2_hpokec_r1128.txt` re-enabled on C21. Card A (`wp-a` 03230a8, one-hot → id lookup + card 25) is not merged: its suite never ran after the lab closed. Its report shows the same val and only 1.19× per epoch, because H-Pokec is CPU-sampler-bound.
+  - New lists `cells_h2snn_lab_moved_1201.txt` and `cells_tuning_lab_moved_1201.txt`.
+- **Released:** `qrls 9565207`.
+- **Submitted:**
+  - 9645675: b2 nodeq finals, 5 tasks.
+  - 9645676 and 9645677: H2S-NN v3b H2GB legs, 3 + 2 tasks.
+  - 9645678 and 9645679: b2 baseline legs, 6 + 3 tasks.
+  - 9645681: 7 H-Pokec homogeneous reruns.
+  - 9645697: H2S-NN LastFM LP, PubMed LP, MUTAG, ENZYMES and PROTEINS, moved from the lab with the lab state of LastFM (9/100) and MUTAG (6/100).
+  - 9645698: Hetero²Net LastFM LP (27/40, lab state) and CSNN LastFM LP.
+- **Still blocked (reported, not rerun):**
+  - **`exceeds_24h`:** one trial does not fit a 24 h gpu_1 leg. Cells: H2S-NN PDNS (18/50); NSD ogbn-mag, OAG-CS and OAG-Eng; H-Pokec U–U LP for R-GCN, HAN, Hetero²Net, HetSheaf, H2SGNN and H2G-former. This needs a code change (per-epoch resume inside a trial, or a faster sampler).
+  - **HetSheaf PDNS seed 3:** 10 tries killed with no end record.
+  - **ogbn-mag H2G-former:** seeds killed at the time limit.
+  - **IEEE-CIS-G HiNormer, H2SGNN and HetSheaf:** degenerate, majority class only.
+  - **MAGNN:** preprocessing not wired (HGB NC/LP), and the H2GB probe has not run.
+  - **Deferred (53 cells):** still paused by the author's decision of 11-24.
