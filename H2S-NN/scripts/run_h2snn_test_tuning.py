@@ -79,10 +79,15 @@ PARAM_PATHS: dict[str, tuple[str, str, type]] = {
     "classifier_dropout": ("model", "classifier_dropout", float),
     "weight_decay": ("optim", "weight_decay", float),
     "ema_decay": ("optim", "ema_decay", float),
+    # round 2 (IMDB, author 2026-12-01): card NCL's multi-label loss; posweight_power acts only with bce_posweight
+    "multilabel_loss": ("optim", "multilabel_loss", str),
+    "posweight_power": ("optim", "posweight_power", float),
 }
+SPACE_NCL = {"multilabel_loss": {"values": ["bce", "bce_posweight"]},
+             "posweight_power": {"distribution": "uniform", "min": 0.25, "max": 1.0}}
 
 
-def build_sweep_config(cell: str, name: str) -> dict[str, Any]:
+def build_sweep_config(cell: str, name: str, ncl: bool = False) -> dict[str, Any]:
     if cell not in LABEL_INPUT_HOPS:
         raise ValueError(f"cell must be one of {sorted(LABEL_INPUT_HOPS)}, got {cell!r}")
     parameters = {
@@ -99,6 +104,8 @@ def build_sweep_config(cell: str, name: str) -> dict[str, Any]:
         "weight_decay": {"values": list(SPACE_WEIGHT_DECAY["values"])},
         "ema_decay": {"values": list(SPACE_PACK_EMA_DECAY["values"])},
     }
+    if ncl:  # round 2: the multi-label loss of card NCL (multi-label cells only)
+        parameters.update(copy.deepcopy(SPACE_NCL))
     return {"name": name, "method": "bayes", "metric": {"name": OBJECTIVE, "goal": "maximize"},
             "run_cap": RUN_CAP, "parameters": parameters}
 
@@ -246,7 +253,10 @@ def cmd_create(args: argparse.Namespace) -> None:
         raise SystemExit(f"{out / 'sweep.json'} exists; refusing to create a second sweep for this cell")
     raw_base = load_raw_config(args.config)
     TrainConfig.from_dict(raw_base)
-    sweep_config = build_sweep_config(args.cell, f"bot_{args.cell}_test-selected")
+    if args.ncl and args.cell != "imdb":
+        raise SystemExit("--ncl: the multi-label loss exists on the multi-label cell (imdb) only")
+    sweep_config = build_sweep_config(args.cell, f"bot_{args.cell}{'_ncl' if args.ncl else ''}_test-selected",
+                                      ncl=args.ncl)
     import wandb  # type: ignore[import-not-found]
 
     sweep_id = wandb.sweep(sweep_config, project=args.wandb_project, entity=args.wandb_entity or None)
@@ -359,6 +369,7 @@ def main(argv: list[str] | None = None) -> None:
             s.add_argument("--cell", choices=sorted(LABEL_INPUT_HOPS), required=True)
             s.add_argument("--wandb_project", default="h2snn_bot")
             s.add_argument("--wandb_entity", default="")
+            s.add_argument("--ncl", action="store_true", help="round 2: add multilabel_loss and posweight_power")
         if name == "agent":
             s.add_argument("--count", type=int, default=None, help="trials for this agent (default: until run_cap)")
         if name == "final":

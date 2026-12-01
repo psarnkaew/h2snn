@@ -55,6 +55,9 @@ class BotObjectiveTest(unittest.TestCase):
                             launch=_stub_launch)
             self.assertTrue(rec["failed"])
         self.assertEqual(build_sweep_config("dblp", "x")["parameters"]["label_input_hops"]["values"], [0, 2])
+        self.assertNotIn("multilabel_loss", build_sweep_config("imdb", "x")["parameters"])
+        self.assertEqual(build_sweep_config("imdb", "x", ncl=True)["parameters"]["multilabel_loss"]["values"],
+                         ["bce", "bce_posweight"])
 
 
 if __name__ == "__main__":
