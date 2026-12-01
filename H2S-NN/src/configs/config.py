@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -170,6 +171,23 @@ EVALUATION_ONLY_KEYS: tuple[str, ...] = ("type_only_maps", "knockout_nodes")
 # no_path_cells with identity maps. A comparison arm: refused in a tuning base config and never a
 # search-space parameter, like `model.arm`.
 IDENTITY_MAP_ARMS: tuple[str, ...] = ("full", "no_path_cells")
+# Win-plan card V4 (H2S-NN v4 architecture, Stage 1): every new model key with its off value (each off =
+# bit-identical to fe25277). V1 `sheaf_stalk_dim` (block SO(4) sheaf), V2 `geom_dropout` (separate geometry
+# input), V3 `featureless_init` / `featureless_anchor_weight` (featureless types), V4b `num_solves` (two
+# stacked anchored solves). Full-batch node classification and link prediction only.
+V4_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
+    (("model", "sheaf_stalk_dim"), None),
+    (("model", "geom_dropout"), None),
+    (("model", "featureless_init"), "embedding"),
+    (("model", "featureless_anchor_weight"), 1.0),
+    (("model", "num_solves"), 1),
+)
+#: V1: the only stalk-block size of Stage 1 (blocks in SO(4)).
+V4_STALK_DIMS: tuple[int, ...] = (4,)
+V4_FEATURELESS_INITS: tuple[str, ...] = ("embedding", "type_only")
+#: V4b: the arms both layers take (with `ablation.fact_maps_identity` and `path_weight_input: endpoints`).
+V4B_ARMS: tuple[str, ...] = ("full", "no_path_cells")
+V4B_PATH_WEIGHT_INPUTS: tuple[str, ...] = ("full", "endpoints")
 # Every arm key of a v3-B comparison arm, (section, key, value of the full model).
 ARM_KEYS: tuple[tuple[str, str, str], ...] = (("model", "arm", "full"),
                                               ("ablation", "path_weight_input", "full"),
@@ -1438,8 +1456,54 @@ class ModelConfig:
     # log_weight_range_stop raise (StopConditionError), as T_max does. Fixed, never tuned.
     tau_stop: float = 50.0
     log_weight_range_stop: float = 30.0
+    # Win-plan card V4 (Stage 1), all off by default (bit-identical to fe25277; `V4_KEYS`):
+    # V1: None = TD-1 maps; 4 = block SO(4) sheaf, K = d / 4 channels, one c_e per fact, one solve.
+    sheaf_stalk_dim: int | None = None
+    # V2: None = the geometry (edge MLP, g) reads the anchor's h0; a value p = it reads
+    # dropout(h_clean, p) (h_clean = the encoder output before its dropout), the anchor keeps encoder_dropout.
+    geom_dropout: float | None = None
+    # V3: "embedding" = a featureless type has one learned row per node; "type_only" = GELU(q_t) for every
+    # node of the type (no per-node parameter).
+    featureless_init: str = "embedding"
+    # V3: anchor weight w_t of featureless types (1 for featured types), normalised by the max over the
+    # types present: lambda_v = w_t(v) / max_s w_s. Fixed, never learned. 1.0 = the unweighted anchor.
+    featureless_anchor_weight: float = 1.0
+    # V4b: 1 = one anchored solve; 2 = two stacked solves with the W_mix block between them.
+    num_solves: int = 1
+
+    def v4_keys_on(self) -> tuple[str, ...]:
+        """The card-V4 keys set to a value other than off (names); empty = the fe25277 model."""
+        return tuple(path[-1] for path, off in V4_KEYS if getattr(self, path[-1]) != off)
+
+    def _validate_v4(self) -> None:
+        stalk = self.sheaf_stalk_dim
+        if stalk is not None:
+            if isinstance(stalk, bool) or not isinstance(stalk, int) or stalk not in V4_STALK_DIMS:
+                raise ValueError(f"model.sheaf_stalk_dim must be None or one of {V4_STALK_DIMS}, "
+                                 f"got {stalk!r}.")
+            if self.d % stalk != 0:
+                raise ValueError(f"model.sheaf_stalk_dim {stalk} needs d % {stalk} == 0, got d={self.d}.")
+            if self.arm == "free_cell_maps":
+                raise ValueError("model.sheaf_stalk_dim (V1) refuses model.arm: free_cell_maps.")
+        geom = self.geom_dropout
+        if geom is not None:
+            if isinstance(geom, bool) or not isinstance(geom, (int, float)) or not 0.0 <= geom < 1.0:
+                raise ValueError(f"model.geom_dropout must be None or a number in [0, 1), got {geom!r}.")
+        if not isinstance(self.featureless_init, str) or self.featureless_init not in V4_FEATURELESS_INITS:
+            raise ValueError(f"model.featureless_init must be one of {V4_FEATURELESS_INITS}, got "
+                             f"{self.featureless_init!r}.")
+        weight = self.featureless_anchor_weight
+        if (isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight)
+                or not weight > 0.0):
+            raise ValueError(f"model.featureless_anchor_weight must be a positive number, got {weight!r}.")
+        solves = self.num_solves
+        if isinstance(solves, bool) or not isinstance(solves, int) or solves not in (1, 2):
+            raise ValueError(f"model.num_solves must be 1 or 2, got {solves!r}.")
+        if solves == 2 and self.arm not in V4B_ARMS:
+            raise ValueError(f"model.num_solves: 2 (V4b) takes model.arm in {V4B_ARMS}, got {self.arm!r}.")
 
     def __post_init__(self) -> None:
+        self._validate_v4()
         if self.graph_pooling not in GRAPH_POOLINGS:
             raise ValueError(
                 f"model.graph_pooling must be one of {GRAPH_POOLINGS}, got {self.graph_pooling!r}.")
@@ -1530,6 +1594,12 @@ class ModelConfig:
             solver_max_iterations=raw.get("solver_max_iterations", 100),
             tau_stop=float(raw.get("tau_stop", 50.0)),
             log_weight_range_stop=float(raw.get("log_weight_range_stop", 30.0)),
+            # Card V4: not cast, validated in __post_init__.
+            sheaf_stalk_dim=raw.get("sheaf_stalk_dim", None),
+            geom_dropout=raw.get("geom_dropout", None),
+            featureless_init=raw.get("featureless_init", "embedding"),
+            featureless_anchor_weight=raw.get("featureless_anchor_weight", 1.0),
+            num_solves=raw.get("num_solves", 1),
         )
 
 
@@ -1721,6 +1791,25 @@ class TrainConfig:
             raise ValueError(
                 f"ablation.fact_maps_identity is defined for model.arm in {IDENTITY_MAP_ARMS} (S2, S0; "
                 f"spec 1.23), got {self.model.arm!r}.")
+        v4_on = self.model.v4_keys_on()
+        if v4_on:
+            # Card V4 Stage 1 scope: full-batch NC and LP only (mini-batch is a Stage 2 card).
+            if self.data.task_type == "graph_classification":
+                raise ValueError(f"model.{', model.'.join(v4_on)} (card V4) refuse graph classification.")
+            if self.data.training_mode == "minibatch":
+                raise ValueError(f"model.{', model.'.join(v4_on)} (card V4) refuse data.training_mode: "
+                                 "minibatch (Stage 1 is full batch only).")
+        if self.model.num_solves == 2:
+            ablation, evaluation = self.ablation, self.evaluation
+            if ablation.path_weight_input not in V4B_PATH_WEIGHT_INPUTS:
+                raise ValueError(f"model.num_solves: 2 (V4b) takes ablation.path_weight_input in "
+                                 f"{V4B_PATH_WEIGHT_INPUTS}, got {ablation.path_weight_input!r}.")
+            for name in ("ego_head", "h0_only_readout", "direction_blind_maps"):
+                if getattr(ablation, name):
+                    raise ValueError(f"model.num_solves: 2 (V4b) refuses ablation.{name}.")
+            if evaluation.knockout_nodes or evaluation.type_only_maps:
+                raise ValueError("model.num_solves: 2 (V4b) refuses evaluation.knockout_nodes and "
+                                 "evaluation.type_only_maps.")
 
     @property
     def exp_dir(self) -> Path:
@@ -1827,7 +1916,7 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
     values: the view the tuning fingerprints hash, so a configuration without the pack keeps its
     `b0f13fb` fingerprint (existing sweeps resume unchanged). A key set to another value stays."""
     out = dict(payload)
-    for path, off in REGULARISATION_PACK_KEYS:
+    for path, off in REGULARISATION_PACK_KEYS + V4_KEYS:
         *sections, key = path
         parent: Any = out
         for name in sections:
