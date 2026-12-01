@@ -457,6 +457,143 @@ class IdentityMapOperator:
         return self.scale.view(-1, 1, 1) * eye
 
 
+class BlockSOMapOperator:
+    """Card V4, V1: block SO(s) restriction maps, `F_e = c_e diag(B_e^{(1)}, ..., B_e^{(K)})` with
+    `B_e^{(c)} in SO(s)` acting on the K = d / s channels of the stalk (`x_v` viewed as `[K, s]`).
+
+    Args:
+        scale: `[E]` positive conformal scale `c_e` (one per fact, shared by the K blocks: `a_e = c_e^2`).
+        blocks: `[E, K, s, s]` orthogonal blocks of this side (the frame already applied), or None when
+            every block is the identity (the side is trivial: `F_e = c_e I`).
+        d: the stalk width `K s`.
+
+    Storage per fact: `K s^2` entries plus the scale. Nothing `[E, d, d]` is built by the applications;
+    `materialize` exists for tests only.
+    """
+
+    def __init__(self, scale: torch.Tensor, blocks: torch.Tensor | None, d: int) -> None:
+        if scale.dim() != 1:
+            raise ValueError(f"scale must be [E], got {tuple(scale.shape)}.")
+        if blocks is not None:
+            if (blocks.dim() != 4 or blocks.size(0) != scale.size(0) or blocks.size(-1) != blocks.size(-2)
+                    or blocks.size(1) * blocks.size(-1) != d):
+                raise ValueError(f"blocks must be [{scale.size(0)}, K, s, s] with K s = {d}, got "
+                                 f"{tuple(blocks.shape)}.")
+        self.scale = scale
+        self.blocks = blocks
+        self._d = int(d)
+
+    @property
+    def num_edges(self) -> int:
+        return int(self.scale.size(0))
+
+    @property
+    def d(self) -> int:
+        return self._d
+
+    @property
+    def trivial(self) -> bool:
+        """Every block is the identity (`F_e = c_e I`)."""
+        return self.blocks is None
+
+    def stored_elements(self) -> int:
+        """`E` scales plus `E K s^2` block entries (none on a trivial side)."""
+        return int(self.scale.numel() + (0 if self.blocks is None else self.blocks.numel()))
+
+    def select(self, rows: torch.Tensor) -> "BlockSOMapOperator":
+        """The maps of `rows` (any shape, flattened) as a new operator."""
+        flat = rows.reshape(-1)
+        return BlockSOMapOperator(self.scale.index_select(0, flat),
+                                  None if self.blocks is None else self.blocks.index_select(0, flat),
+                                  self._d)
+
+    def _orthogonal(self, y: torch.Tensor, transpose: bool) -> torch.Tensor:
+        """`B y` per row and channel (or `B^T y`); exactly `y` when the side is trivial."""
+        if self.blocks is None:
+            return y
+        num_channels, size = int(self.blocks.size(1)), int(self.blocks.size(-1))
+        middle = (1,) * (y.dim() - 2)
+        blocks = self.blocks.reshape((self.blocks.size(0),) + middle + self.blocks.shape[1:])
+        if transpose:
+            blocks = blocks.transpose(-2, -1)
+        grouped = y.reshape(y.shape[:-1] + (num_channels, size, 1))
+        return (blocks @ grouped).reshape(y.shape)
+
+    def _check_input(self, x: torch.Tensor) -> None:
+        if x.dim() < 2 or x.size(0) != self.num_edges or x.size(-1) != self._d:
+            raise ValueError(
+                f"expected [{self.num_edges}, ..., {self._d}] input, got {tuple(x.shape)}."
+            )
+
+    def apply(self, x: torch.Tensor) -> torch.Tensor:
+        """`F_e x_e = c_e B_e x_e` for `x` of shape `[E, d]` or `[E, n, d]`."""
+        self._check_input(x)
+        return _broadcast_rows(self.scale, x) * self._orthogonal(x, False)
+
+    def apply_T(self, y: torch.Tensor) -> torch.Tensor:
+        """`F_e^T y_e = c_e B_e^T y_e`."""
+        self._check_input(y)
+        return _broadcast_rows(self.scale, y) * self._orthogonal(y, True)
+
+    def apply_inverse(self, y: torch.Tensor) -> torch.Tensor:
+        """`F_e^-1 y_e = c_e^-1 B_e^T y_e` -- closed form, no solve."""
+        self._check_input(y)
+        return self._orthogonal(y, True) / _broadcast_rows(self.scale, y)
+
+    def apply_inverse_T(self, y: torch.Tensor) -> torch.Tensor:
+        """`F_e^-T y_e = c_e^-1 B_e y_e`."""
+        self._check_input(y)
+        return self._orthogonal(y, False) / _broadcast_rows(self.scale, y)
+
+    def apply_orthogonal(self, x: torch.Tensor) -> torch.Tensor:
+        """`B_e x_e`: the map without its scale."""
+        self._check_input(x)
+        return self._orthogonal(x, False)
+
+    def apply_orthogonal_T(self, y: torch.Tensor) -> torch.Tensor:
+        """`B_e^T y_e`, the transpose and the inverse of `apply_orthogonal`."""
+        self._check_input(y)
+        return self._orthogonal(y, True)
+
+    # ------------------------------------------------- dense reference (tests/subsets)
+    def _orthogonal_factor(self) -> torch.Tensor:
+        """Explicit `[E, d, d]` block-diagonal orthogonal factor."""
+        eye = torch.eye(self._d, dtype=self.scale.dtype, device=self.scale.device)
+        if self.blocks is None:
+            return eye.expand(self.num_edges, self._d, self._d).clone()
+        if self.num_edges == 0:
+            return eye.expand(0, self._d, self._d).clone()
+        return torch.stack([torch.block_diag(*row.unbind(0)) for row in self.blocks])
+
+    def materialize(self) -> torch.Tensor:
+        """Dense `[E, d, d]` maps. For tests and small gathered subsets only."""
+        return self.scale.view(-1, 1, 1) * self._orthogonal_factor()
+
+    def materialize_inverse(self) -> torch.Tensor:
+        """Dense `[E, d, d]` closed-form inverses `c^-1 B^T`. Tests/subsets only."""
+        return self._orthogonal_factor().transpose(-2, -1) / self.scale.view(-1, 1, 1)
+
+    def materialize_with_inverse(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(materialize(), materialize_inverse())` sharing one orthogonal product."""
+        orthogonal = self._orthogonal_factor()
+        scale = self.scale.view(-1, 1, 1)
+        return scale * orthogonal, orthogonal.transpose(-2, -1) / scale
+
+
+def _mix_block_rows(first: BlockSOMapOperator, second: BlockSOMapOperator,
+                    take_second: torch.Tensor) -> BlockSOMapOperator:
+    """`_mix_rows` for block maps (card V4, V1): row-wise choice of the blocks (identity blocks for a
+    trivial side) and of the scale."""
+    scale = torch.where(take_second, second.scale, first.scale)
+    if first.blocks is None and second.blocks is None:
+        return BlockSOMapOperator(scale, None, first.d)
+    like = first.blocks if first.blocks is not None else second.blocks
+    eye = torch.eye(like.size(-1), dtype=like.dtype, device=like.device).expand_as(like)
+    a = first.blocks if first.blocks is not None else eye
+    b = second.blocks if second.blocks is not None else eye
+    return BlockSOMapOperator(scale, torch.where(take_second.view(-1, 1, 1, 1), b, a), first.d)
+
+
 def _mix_rows(
     first: TD1MapOperator | DenseMapOperator | IdentityMapOperator,
     second: TD1MapOperator | DenseMapOperator | IdentityMapOperator,
@@ -465,6 +602,8 @@ def _mix_rows(
     """Row-wise choice between two operators over the same rows: row `p` is `second`'s map
     where `take_second[p]`, else `first`'s. Used for hops traversed against their stored
     direction, whose near side is the target role."""
+    if isinstance(first, BlockSOMapOperator):  # card V4, V1
+        return _mix_block_rows(first, second, take_second)
     if isinstance(first, IdentityMapOperator):
         return IdentityMapOperator(torch.where(take_second, second.scale, first.scale), first.d)
     if isinstance(first, DenseMapOperator):

@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from src.models.map_operators import (
+    BlockSOMapOperator,
     EdgeMapPair,
     IdentityMapOperator,
     TD1MapOperator,
@@ -265,5 +266,172 @@ class TD1NodeToEdgeSheaf(nn.Module):
             h, relation_embeddings, enabled=self.checkpoint)
         factors = TD1Factors(scale=scale, rotation=rotation, subspaces=self.subspaces(),
                              frames=self.frames())
+        return TD1NodeToEdgeSheafOutput(maps=self.operators(factors, edge_type, type_only),
+                                        factors=factors)
+
+
+# ----------------------------------------------------------------------------- card V4, V1
+class BlockFactors(NamedTuple):
+    """Card V4, V1: what the block maps of one edge set are built from (the anchored solve's params):
+    the shared scale `[E]`, the per-fact instance blocks `[E, K, s, s]` (`exp(C_e^{(c)})` for rho(r) != r,
+    `exp(C_e^{(c)} / 2)` for rho(r) = r) and the relation frames `[R_f, K, s, s]` (rows of the relations
+    with rho(r) != r, ascending relation id)."""
+
+    scale: torch.Tensor
+    instance: torch.Tensor
+    frames: torch.Tensor
+
+
+def block_edge_maps(factors: BlockFactors, edge_type: torch.Tensor, num_relations: int,
+                    shared_role_relations: tuple[int, ...], d: int,
+                    type_only: bool = False) -> EdgeMapPair:
+    """The source and target block operators of one edge set (card V4, V1), per channel c:
+
+    - rho(r) != r: source `c_e I`, target `c_e R_r^{(c)} exp(C_e^{(c)})`;
+    - rho(r) = r: source `c_e exp(-C_e^{(c)}/2)` (the stored block transposed), target `c_e exp(+C_e^{(c)}/2)`;
+    - `type_only` (N2c): `C_e = 0` on every row (frames alone)."""
+    scale, instance, frames = factors
+    shared = set(int(r) for r in shared_role_relations)
+    framed = [r for r in range(num_relations) if r not in shared]
+    eye = torch.eye(instance.size(-1), dtype=instance.dtype, device=instance.device).expand_as(instance)
+    inst = eye if type_only else instance
+    frame_row = torch.full((num_relations,), -1, dtype=torch.long, device=edge_type.device)
+    if framed:
+        frame_row[framed] = torch.arange(len(framed), device=edge_type.device)
+    row_frame = frame_row[edge_type]                                  # [E], -1 on shared-role rows
+    has_frame = row_frame >= 0
+    any_shared = bool((~has_frame).any())
+    if framed and bool(has_frame.any()):
+        gathered = frames.index_select(0, row_frame.clamp_min(0))      # [E, K, s, s]
+        framed_tgt = gathered @ inst
+        tgt_blocks = torch.where(has_frame.view(-1, 1, 1, 1), framed_tgt, inst) if any_shared else framed_tgt
+    else:
+        tgt_blocks = inst
+    src_blocks = None
+    if any_shared and not type_only:
+        src_blocks = torch.where(has_frame.view(-1, 1, 1, 1), eye, instance.transpose(-2, -1))
+    return EdgeMapPair(src=BlockSOMapOperator(scale, src_blocks, d),
+                       tgt=BlockSOMapOperator(scale, tgt_blocks, d))
+
+
+class BlockSONodeToEdgeSheaf(nn.Module):
+    """Card V4, V1 (`model.sheaf_stalk_dim: s`): block SO(s) node->edge maps on K = d / s channels.
+
+        [k_e, s_e] = edge_mlp([h_u, h_v, rel_emb(r)])          K s(s-1)/2 + 1 outputs
+        C_e^{(c)}  = skew(k_e^{(c)}) in so(s),   c_e = softplus(s_e) + scale_eps   (one c_e per fact)
+        R_r^{(c)}  = matrix_exp(skew(A_r^{(c)})),  A in R^{R_f x K x s(s-1)/2} drawn N(0, 1)
+
+    No FastHPP frame and no `U_r` (map_rank unused). The skew rows of the MLP's last layer (weights and
+    bias) are zero (`C_e = 0` at init); the scale row keeps the default `nn.Linear` init. Shared roles,
+    `identity_maps` (S2) and `type_only` (N2c) as in `TD1NodeToEdgeSheaf`.
+    """
+
+    def __init__(self, d: int, d_r: int, num_relations: int, hidden_dim: int, stalk_dim: int,
+                 scale_eps: float, checkpoint: bool = True, shared_role_relations: tuple[int, ...] = (),
+                 identity_maps: bool = False) -> None:
+        super().__init__()
+        if stalk_dim < 2 or d % stalk_dim != 0:
+            raise ValueError(f"sheaf_stalk_dim must be >= 2 and divide d={d}, got {stalk_dim}.")
+        if scale_eps <= 0.0:
+            raise ValueError(f"scale_eps must be positive, got {scale_eps}.")
+        self.d = d
+        self.d_r = d_r
+        self.num_relations = num_relations
+        self.stalk_dim = stalk_dim
+        self.num_channels = d // stalk_dim
+        self.block_skew = stalk_dim * (stalk_dim - 1) // 2
+        self.num_skew = self.num_channels * self.block_skew
+        self.scale_eps = scale_eps
+        self.checkpoint = checkpoint
+        self.shared_role_relations = _validate_shared(shared_role_relations, num_relations)
+        shared = set(self.shared_role_relations)
+        self.framed_relations = tuple(r for r in range(num_relations) if r not in shared)
+        self.frame_params = nn.Parameter(
+            torch.empty(len(self.framed_relations), self.num_channels, self.block_skew))
+        nn.init.normal_(self.frame_params, mean=0.0, std=1.0)
+        self.edge_mlp = _build_mlp(2 * d + d_r, hidden_dim, self.num_skew + 1)
+        last = self.edge_mlp[-1]
+        with torch.no_grad():  # C_e = 0 at init; the scale row keeps the default Linear init
+            last.weight[:self.num_skew].zero_()
+            last.bias[:self.num_skew].zero_()
+        self.identity_maps = identity_maps
+        if identity_maps:
+            del self.frame_params
+            scale_row = nn.Linear(hidden_dim, 1)
+            with torch.no_grad():
+                scale_row.weight.copy_(last.weight[self.num_skew:])
+                scale_row.bias.copy_(last.bias[self.num_skew:])
+            self.edge_mlp[-1] = scale_row
+
+    def frames(self) -> torch.Tensor:
+        """`[R_f, K, s, s]` frames `R_r^{(c)} = exp(skew(A_r^{(c)}))` (ascending relation id)."""
+        s = self.stalk_dim
+        if not self.framed_relations:
+            return self.frame_params.new_zeros((0, self.num_channels, s, s))
+        return torch.linalg.matrix_exp(skew_from_coefficients(self.frame_params, s))
+
+    def operators(self, factors: BlockFactors, edge_type: torch.Tensor,
+                  type_only: bool = False) -> EdgeMapPair:
+        """The two sides' operators from `factors` (also the anchored solve's `build`)."""
+        return block_edge_maps(factors, edge_type, self.num_relations, self.shared_role_relations,
+                               self.d, type_only)
+
+    def _edge_outputs(self, h: torch.Tensor, relation_embeddings: torch.Tensor,
+                      src_idx: torch.Tensor, tgt_idx: torch.Tensor,
+                      edge_type: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """As `TD1NodeToEdgeSheaf._edge_outputs`: skew part antisymmetrised and scale input
+        symmetrised over both input orders on shared-role edges."""
+        raw = self.edge_mlp(torch.cat([h[src_idx], h[tgt_idx], relation_embeddings[edge_type]],
+                                      dim=-1))
+        skew, scale = raw[:, :-1], raw[:, -1]
+        if self.shared_role_relations:
+            shared = _relation_mask(self.shared_role_relations, self.num_relations,
+                                    edge_type.device)[edge_type]
+            rows = shared.nonzero(as_tuple=True)[0]
+            if rows.numel():
+                swapped = self.edge_mlp(torch.cat(
+                    [h[tgt_idx[rows]], h[src_idx[rows]], relation_embeddings[edge_type[rows]]],
+                    dim=-1))
+                scale = scale.index_put((rows,), 0.5 * (scale[rows] + swapped[:, -1]))
+                if skew.size(-1):
+                    skew = skew.index_put((rows,), 0.5 * (skew[rows] - swapped[:, :-1]))
+        return skew, scale
+
+    def _scale(self, h: torch.Tensor, relation_embeddings: torch.Tensor, src_idx: torch.Tensor,
+               tgt_idx: torch.Tensor, edge_type: torch.Tensor) -> torch.Tensor:
+        _, raw = self._edge_outputs(h, relation_embeddings, src_idx, tgt_idx, edge_type)
+        return F.softplus(raw) + self.scale_eps
+
+    def _factors(self, h: torch.Tensor, relation_embeddings: torch.Tensor, src_idx: torch.Tensor,
+                 tgt_idx: torch.Tensor, edge_type: torch.Tensor
+                 ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(c_e [E], instance blocks [E, K, s, s])`: `exp(C_e^{(c)})` for rho(r) != r,
+        `exp(C_e^{(c)} / 2)` for rho(r) = r."""
+        skew, raw_scale = self._edge_outputs(h, relation_embeddings, src_idx, tgt_idx, edge_type)
+        scale = F.softplus(raw_scale) + self.scale_eps
+        generator = skew_from_coefficients(
+            skew.reshape(skew.size(0), self.num_channels, self.block_skew), self.stalk_dim)
+        if self.shared_role_relations:
+            shared = _relation_mask(self.shared_role_relations, self.num_relations,
+                                    edge_type.device)[edge_type]
+            half = torch.where(shared, 0.5, 1.0).to(generator.dtype)
+            generator = generator * half.view(-1, 1, 1, 1)
+        return scale, torch.linalg.matrix_exp(generator)
+
+    def forward(self, h: torch.Tensor, edge_index: torch.Tensor, edge_type: torch.Tensor,
+                relation_embeddings: torch.Tensor, type_only: bool = False) -> TD1NodeToEdgeSheafOutput:
+        src_idx = edge_index[0]
+        tgt_idx = edge_index[1]
+        if self.identity_maps:
+            scale = checkpoint_if_grad(
+                lambda h_in, rel_in: self._scale(h_in, rel_in, src_idx, tgt_idx, edge_type),
+                h, relation_embeddings, enabled=self.checkpoint)
+            return TD1NodeToEdgeSheafOutput(maps=EdgeMapPair(
+                src=IdentityMapOperator(scale, self.d), tgt=IdentityMapOperator(scale, self.d)),
+                factors=None)
+        scale, instance = checkpoint_if_grad(
+            lambda h_in, rel_in: self._factors(h_in, rel_in, src_idx, tgt_idx, edge_type),
+            h, relation_embeddings, enabled=self.checkpoint)
+        factors = BlockFactors(scale=scale, instance=instance, frames=self.frames())
         return TD1NodeToEdgeSheafOutput(maps=self.operators(factors, edge_type, type_only),
                                         factors=factors)
