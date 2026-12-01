@@ -888,8 +888,13 @@ class H2SNN(nn.Module):
         path_input = self.path_inputs(h0, geometry)
         betas, weights, latents = [], [], []
         for group in groups:
-            latent = self._path_latent(path_input, group, layer)
-            w = self._path_weights(latent, group, h0, layer)
+            # layer 1 keeps the 3/4-argument calls (callers and monkeypatches of these methods)
+            if layer == 1:
+                latent = self._path_latent(path_input, group)
+                w = self._path_weights(latent, group, h0)
+            else:
+                latent = self._path_latent(path_input, group, layer=layer)
+                w = self._path_weights(latent, group, h0, layer=layer)
             beta = w * group.path_weight.to(w.dtype) if group.path_weight is not None else w
             betas.append(beta)
             weights.append(w)
@@ -944,7 +949,9 @@ class H2SNN(nn.Module):
         groups = tuple(group for group in face_groups if group.num_faces > 0)
         arm = self.arm
         cells_in_solve = arm not in ("closure_only", "no_path_cells", "instance_features")
-        betas, weights, latents = self._cell_weights(geometry_source, geometry, groups, layer)
+        # layer 1 keeps the 3-argument call (callers and monkeypatches of `_cell_weights`)
+        betas, weights, latents = (self._cell_weights(geometry_source, geometry, groups) if layer == 1
+                                   else self._cell_weights(geometry_source, geometry, groups, layer=2))
         if weights:
             if self.training and layer == 1:  # the adaptive proposal's input for the next epoch (Part H3)
                 self.last_path_weights = tuple(w.detach() for w in weights)
