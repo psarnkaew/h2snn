@@ -314,6 +314,23 @@ def block_edge_maps(factors: BlockFactors, edge_type: torch.Tensor, num_relation
                        tgt=BlockSOMapOperator(scale, tgt_blocks, d))
 
 
+#: Card V4, V1: most s x s matrices per `torch.linalg.matrix_exp` call. Its backward builds 2s x 2s block
+#: matrices and stacks several of them in one buffer; above about 5.6M 4 x 4 matrices that buffer has more than
+#: 2^31 elements and the CUDA kernel fails with an illegal memory access (ACM: 273k facts x 32 channels).
+#: Batches up to this size take the single call (unchanged); larger ones are split into chunks of this size.
+MATRIX_EXP_CHUNK: int = 1 << 22
+
+
+def chunked_matrix_exp(generator: torch.Tensor) -> torch.Tensor:
+    """`torch.linalg.matrix_exp` over `[..., s, s]`, in chunks of `MATRIX_EXP_CHUNK` matrices when the batch
+    is larger (each matrix's exponential is computed independently)."""
+    flat = generator.reshape((-1,) + generator.shape[-2:])
+    if flat.size(0) <= MATRIX_EXP_CHUNK:
+        return torch.linalg.matrix_exp(generator)
+    parts = [torch.linalg.matrix_exp(part) for part in flat.split(MATRIX_EXP_CHUNK)]
+    return torch.cat(parts).reshape(generator.shape)
+
+
 class BlockSONodeToEdgeSheaf(nn.Module):
     """Card V4, V1 (`model.sheaf_stalk_dim: s`): block SO(s) node->edge maps on K = d / s channels.
 
@@ -416,7 +433,7 @@ class BlockSONodeToEdgeSheaf(nn.Module):
                                     edge_type.device)[edge_type]
             half = torch.where(shared, 0.5, 1.0).to(generator.dtype)
             generator = generator * half.view(-1, 1, 1, 1)
-        return scale, torch.linalg.matrix_exp(generator)
+        return scale, chunked_matrix_exp(generator)
 
     def forward(self, h: torch.Tensor, edge_index: torch.Tensor, edge_type: torch.Tensor,
                 relation_embeddings: torch.Tensor, type_only: bool = False) -> TD1NodeToEdgeSheafOutput:
