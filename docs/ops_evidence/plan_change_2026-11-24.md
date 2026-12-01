@@ -436,3 +436,9 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - **IEEE-CIS-G HiNormer, H2SGNN and HetSheaf:** degenerate, majority class only.
   - **MAGNN:** preprocessing not wired (HGB NC/LP), and the H2GB probe has not run.
   - **Deferred (53 cells):** still paused by the author's decision of 11-24.
+- **2026-12-01 21:30: H2S-NN cancelled again** (author: "cancel the H2S-NN work for a while and run baselines; keep BOT finals; keep 2 GPUs free for other experiments").
+  - `qdel` of the ops H2S-NN legs: 9645676, 9645677 and 9645697 (lab-moved H2S-NN; the copied state stays on TSUBAME).
+  - `qdel` of win-plan jobs: 9645516 (LPL round 3, was running) and 9645528 (BOT round 2, IMDB). The win-plan session must be told.
+  - Kept: 9645529 (BOT round-1 finals) and 9645515 (PUB baselines).
+  - `t4_auto.py`: `H2SNN_HOLD = True` (backup `.bak_hold1201b`).
+  - The baseline jobs got `qalter -p -100`, so new jobs submitted at the default priority start before them. There is no hard GPU cap.
