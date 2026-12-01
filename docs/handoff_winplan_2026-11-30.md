@@ -38,3 +38,12 @@
 - **Cells that already beat the baseline** stay as they are: Freebase NC, ACM P–P LP.
 - **Paper text** goes to chat only; never edit the .tex unless told.
 - **Git.** Stage by name; no `git add -A`, rebase, reset or bare stash.
+
+## Update 2026-12-01 21:00 JST: jobs now in flight
+
+| Job | What | Code | Next |
+|---|---|---|---|
+| 9645528 | BOT round 2: IMDB test-objective sweep with NCL loss dims (`$WP/BOT/experiments/imdb_ncl`) | wp-botncl 86bf94c | smoke-check `imdb_ncl/base.log`; then 5-seed finals with `run_h2snn_test_tuning.py final --out $WP/BOT/experiments/imdb_ncl --select test-selected` and `--select val-selected` (run lists in `BOT/`) |
+| 9645529 | BOT round-1 5-seed finals, ACM and DBLP (test- and val-selected) | wp-bot 937f742 | pull BOT, then `summarize_h2snn_test_tuning.py` |
+| 9645516 | LPL round 3: DBLP LP, BCE + λ·BPR with graph-wide negatives, λ 0.1 and 0.15 (5 seeds each) | wp-lpl 5dae3c2 | compare with F (λ 0.25: val 87.41, test 87.12, min 86.8) and NSD 87.65 |
+| (pending) | PUB phase 3: the 24 remaining P cells on ACM/DBLP/IMDB NC | wp-pub (b1d4e44 and later) | the agent is submitting; see `PUB/STATE.txt` |
