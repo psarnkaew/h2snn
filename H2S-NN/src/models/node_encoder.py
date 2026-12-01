@@ -22,6 +22,11 @@ class TypeSpecificNodeEncoder(nn.Module):
     `input_dropout` (card 23 C1, `model.input_dropout`): dropout on each featured type's raw
     features before its `Linear`; featureless types are untouched. At 0 (the default) the call
     is skipped, so no RNG is consumed and the forward is that of `b0f13fb`.
+
+    `featureless_init` (card V4, V3): "embedding" (default) = the learned per-node rows above;
+    "type_only" = a featureless type has no per-node parameter, its pre-activation is the type
+    embedding alone, `GELU(q_t)` for every node of the type (no LayerNorm). Featured types unchanged.
+    `forward(..., return_clean=True)` (card V4, V2) returns the output before the dropout.
     """
 
     def __init__(
@@ -34,8 +39,12 @@ class TypeSpecificNodeEncoder(nn.Module):
         type_num_nodes: tuple[int, ...] | None = None,
         type_offsets: tuple[int, ...] | None = None,
         input_dropout: float = 0.0,
+        featureless_init: str = "embedding",
     ) -> None:
         super().__init__()
+        if featureless_init not in ("embedding", "type_only"):
+            raise ValueError(f"featureless_init must be 'embedding' or 'type_only', got {featureless_init!r}.")
+        self.featureless_init = featureless_init
         if not 0.0 <= float(input_dropout) < 1.0:
             raise ValueError(f"input_dropout must be in [0, 1), got {input_dropout}.")
         self.input_dropout = float(input_dropout)
@@ -46,7 +55,7 @@ class TypeSpecificNodeEncoder(nn.Module):
                 f"type_input_dims has {len(type_input_dims)} entries but there are "
                 f"{num_node_types} node types."
             )
-        if any(dim == 0 for dim in type_input_dims):
+        if any(dim == 0 for dim in type_input_dims) and featureless_init == "embedding":
             if type_num_nodes is None or type_offsets is None:
                 raise ValueError(
                     "type_num_nodes and type_offsets are required when a node type has "
@@ -75,6 +84,9 @@ class TypeSpecificNodeEncoder(nn.Module):
                     )
                 )
                 self.identity_embeddings.append(nn.Identity())
+            elif featureless_init == "type_only":  # card V4, V3: no per-node parameter
+                self.encoders.append(nn.Identity())
+                self.identity_embeddings.append(nn.Identity())
             else:
                 num_nodes = int((type_num_nodes or ())[node_type_id])
                 self.encoders.append(nn.Identity())
@@ -93,7 +105,8 @@ class TypeSpecificNodeEncoder(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor, node_type: torch.Tensor,
-                global_node_id: torch.Tensor | None = None) -> torch.Tensor:
+                global_node_id: torch.Tensor | None = None,
+                return_clean: bool = False) -> torch.Tensor:
         """`global_node_id` (Part MB, MB1): each row's node id in the whole graph, for a batch of
         scopes; featureless types then read the embedding row of that id. None: rows are the
         node ids (full batch)."""
@@ -113,6 +126,11 @@ class TypeSpecificNodeEncoder(nn.Module):
                 if self.input_dropout > 0.0:  # card 23 C1; skipped at 0 (no RNG drawn)
                     features = F.dropout(features, self.input_dropout, training=self.training)
                 encoded = self.encoders[node_type_id](features)
+            elif self.featureless_init == "type_only":  # card V4, V3: GELU(q_t) on every node of the type
+                count = int(mask.sum())
+                hidden[mask] = self.activation(
+                    self.type_embeddings.weight[node_type_id].unsqueeze(0).expand(count, -1))
+                continue
             else:
                 # Nodes of a type occupy one contiguous block of the flattened id space
                 # (see stack_node_features), so subtracting the block start gives the
@@ -123,4 +141,6 @@ class TypeSpecificNodeEncoder(nn.Module):
                 encoded = self.identity_embeddings[node_type_id](local_index).to(x.dtype)
             encoded = encoded + self.type_embeddings.weight[node_type_id]
             hidden[mask] = self.activation(encoded)
+        if return_clean:  # card V4, V2: h_clean, before the dropout
+            return hidden
         return self.dropout(hidden)
