@@ -54,7 +54,8 @@ from src.models.sheaf_energy import (
 )
 from src.models.node_encoder import TypeSpecificNodeEncoder
 from src.models.orthogonal import Orthogonal
-from src.models.sheaf_maps import TD1Factors, TD1NodeToEdgeSheaf, validate_map_rank
+from src.models.sheaf_maps import (BlockFactors, BlockSONodeToEdgeSheaf, TD1Factors, TD1NodeToEdgeSheaf,
+                                   validate_map_rank)
 from src.models.vertex_path_laplacian import HolonomyEdgeTerm
 
 
@@ -418,6 +419,20 @@ class H2SNN(nn.Module):
         # map's orthogonal factor is I, so every transport is I; c_e, g, beta_f, tau, solver and head
         # unchanged; the frames, W_r and the skew rows of the edge MLP are not parameters.
         self.identity_maps = ablation.fact_maps_identity
+        # Win-plan card V4 (Stage 1; all off by default = the fe25277 model): V1 block SO(s) sheaf, V2
+        # separate geometry input, V3 featureless types (type_only init, weighted anchor), V4b two solves.
+        self.v4_keys = model_config.v4_keys_on()
+        self.stalk_dim = model_config.sheaf_stalk_dim
+        self.geom_dropout = model_config.geom_dropout
+        self.encoder_dropout = model_config.encoder_dropout
+        self.num_solves = model_config.num_solves
+        if self.v4_keys and not anchored:
+            raise ValueError(f"model.{', model.'.join(self.v4_keys)} (card V4) need the anchored solve "
+                             "(ablation.h0_only_readout is refused).")
+        if dims.in_channels == 0 and (model_config.featureless_init == "type_only"
+                                      or self.geom_dropout is not None):
+            raise ValueError("model.featureless_init: type_only and model.geom_dropout (card V4) need at "
+                             "least one featured node type (in_channels > 0).")
 
         self.node_encoder: TypeSpecificNodeEncoder | None = None
         self.identity_embedding: nn.Embedding | None = None
@@ -435,7 +450,26 @@ class H2SNN(nn.Module):
                 type_num_nodes=dims.type_num_nodes,
                 type_offsets=dims.type_offsets,
                 input_dropout=model_config.input_dropout,
+                featureless_init=model_config.featureless_init,
             )
+        # V3: fixed anchor weight per node type, lambda_t = w_t / max_s w_s over the types present (applied
+        # per forward from node_type); None = the unweighted anchor (no featureless type, or weight 1).
+        if dims.in_channels == 0:
+            featureless = tuple(True for _ in range(dims.num_node_types))
+        elif dims.type_input_dims is None:
+            featureless = tuple(False for _ in range(dims.num_node_types))
+        else:
+            featureless = tuple(int(dim) == 0 for dim in dims.type_input_dims)
+        self.featureless_types = featureless
+        weight = float(model_config.featureless_anchor_weight)
+        self.type_anchor_weights: tuple[float, ...] | None = (
+            None if weight == 1.0 or not any(featureless)
+            else tuple(weight if f else 1.0 for f in featureless))
+        if self.v4_keys:
+            print(f"[card V4] keys on: {', '.join(self.v4_keys)}; featureless node types: "
+                  f"{[t for t, f in enumerate(featureless) if f]}; anchor weight w_t: "
+                  f"{list(self.type_anchor_weights) if self.type_anchor_weights else 'all 1'}; "
+                  f"featureless_init: {model_config.featureless_init}", flush=True)
         self.relation_embedding = nn.Embedding(dims.num_relations, model_config.d_r)
         # rho(r) = r relations of the data's fact layer (the GC path builder needs them).
         self.self_inverse_relations = tuple(dims.self_inverse_relations)
@@ -448,18 +482,7 @@ class H2SNN(nn.Module):
         # Spec 1.25 Z1: the geometry (maps, fact weights, g) reads each endpoint's h0 only; the
         # relational context c is removed.
         # Spec 1.25 Z2: TD-1 maps, one frame per relation with rho(r) != r, rank m = map_rank.
-        self.node_to_edge = TD1NodeToEdgeSheaf(
-            d=d,
-            d_r=model_config.d_r,
-            num_relations=dims.num_relations,
-            hidden_dim=model_config.edge_mlp_hidden_dim,
-            map_rank=model_config.map_rank,
-            scale_eps=model_config.map_scale_eps,
-            orthogonal_map=model_config.orthogonal_map,
-            checkpoint=model_config.checkpointing,
-            shared_role_relations=self.shared_role_relations,
-            identity_maps=self.identity_maps,
-        )
+        self.node_to_edge = self._build_sheaf(model_config, dims)
         # N2c (pre-registration §4.3): C_e = 0 in evaluation forwards only (a training forward raises).
         self.type_only_maps = config.evaluation.type_only_maps
         # Card 5 U2 (ablation plan v2 F3): in an evaluation forward, every cell through one of these
@@ -479,22 +502,11 @@ class H2SNN(nn.Module):
         self.log_weight_bound = float(model_config.path_log_weight_bound)
         self.path_weight_input = ablation.path_weight_input
         # Spec v1.4 (R12): g, i.e. the path encoder and its gate, reads each instance node's h0.
-        path_input_dim = d
         self.path_actions = dims.path_actions
-        hop_dim = model_config.d_r + (3 if dims.path_actions else 0)
-        hidden = model_config.face_mlp_hidden_dim
-        if self.path_weight_input == "full":
-            self.path_encoder = PathEncoder(path_input_dim, hop_dim, hidden, dims.face_lengths)
-        elif self.path_weight_input == "endpoints":
-            hidden = endpoint_hidden_width(hidden, path_input_dim, hop_dim, dims.face_lengths)
-            self.path_encoder = EndpointEncoder(path_input_dim, hop_dim, hidden, dims.face_lengths)
-        elif self.path_weight_input == "schema":
-            self.path_encoder = SchemaEncoder(hop_dim, hidden, dims.face_lengths)
         if self.path_weight_input != "uniform":
             # Gate g, default weight init so the path encoder gets gradients from step 0; bias
             # b = log(path_weight_init), w_f = exp(g) starts near path_weight_init.
-            self.path_gate = nn.Linear(hidden, 1)
-            nn.init.constant_(self.path_gate.bias, math.log(model_config.path_weight_init))
+            self.path_encoder, self.path_gate = self._build_path_weight(model_config, dims)
         else:
             # uniform: w_f = exp(L tanh(b / L)) for every cell (b alone; no g input; spec 1.25 Z4).
             self.path_log_weight = nn.Parameter(
@@ -560,6 +572,64 @@ class H2SNN(nn.Module):
                     max_positions=max(dims.face_lengths, default=1),
                     orthogonal_map=model_config.orthogonal_map,
                 )
+        # Card V4, V4b (num_solves: 2): layer 2's own maps, g and theta_tau^(2), and the mixing block
+        # h1 = LN(x*1 + Dropout_cls(GELU(W_mix [x*1, h_anchor] + b_mix))). Created after every existing
+        # parameter, so the default build draws the same RNG; at num_solves 1 none of them exists.
+        self.node_to_edge_l2: nn.Module | None = None
+        self.path_encoder_l2: nn.Module | None = None
+        self.path_gate_l2: nn.Linear | None = None
+        self.theta_tau_l2: nn.Parameter | None = None
+        self.mix: nn.Linear | None = None
+        self._last_solve_l2: SolveStats | None = None
+        self._last_solve_info_l2: dict[str, float] = {}
+        self.last_path_stats_l2: dict[str, float] = {}
+        self._warm_start_l2: list[tuple[tuple, torch.Tensor]] = []
+        if self.num_solves == 2:
+            self.node_to_edge_l2 = self._build_sheaf(model_config, dims)
+            self.path_encoder_l2, self.path_gate_l2 = self._build_path_weight(model_config, dims)
+            self.theta_tau_l2 = nn.Parameter(torch.tensor(math.log(model_config.tau_init)))
+            self.mix = nn.Linear(2 * d, d)
+            self.mix_dropout = nn.Dropout(model_config.classifier_dropout)
+            self.mix_norm = nn.LayerNorm(d)
+
+    def _build_sheaf(self, model_config, dims: "ModelDims") -> nn.Module:
+        """The fact-map module: TD-1 (spec 1.25 Z2), or the block SO(s) sheaf under card V4 V1."""
+        if model_config.sheaf_stalk_dim is not None:
+            return BlockSONodeToEdgeSheaf(
+                d=model_config.d, d_r=model_config.d_r, num_relations=dims.num_relations,
+                hidden_dim=model_config.edge_mlp_hidden_dim, stalk_dim=model_config.sheaf_stalk_dim,
+                scale_eps=model_config.map_scale_eps, checkpoint=model_config.checkpointing,
+                shared_role_relations=self.shared_role_relations, identity_maps=self.identity_maps)
+        return TD1NodeToEdgeSheaf(
+            d=model_config.d,
+            d_r=model_config.d_r,
+            num_relations=dims.num_relations,
+            hidden_dim=model_config.edge_mlp_hidden_dim,
+            map_rank=model_config.map_rank,
+            scale_eps=model_config.map_scale_eps,
+            orthogonal_map=model_config.orthogonal_map,
+            checkpoint=model_config.checkpointing,
+            shared_role_relations=self.shared_role_relations,
+            identity_maps=self.identity_maps,
+        )
+
+    def _build_path_weight(self, model_config, dims: "ModelDims") -> tuple[nn.Module, nn.Linear]:
+        """g: the path encoder of `ablation.path_weight_input` (not `uniform`) and its gate (bias
+        `log(path_weight_init)`), created in this order."""
+        # Spec v1.4 (R12): g, i.e. the path encoder and its gate, reads each instance node's h0.
+        path_input_dim = model_config.d
+        hop_dim = model_config.d_r + (3 if dims.path_actions else 0)
+        hidden = model_config.face_mlp_hidden_dim
+        if self.path_weight_input == "full":
+            encoder = PathEncoder(path_input_dim, hop_dim, hidden, dims.face_lengths)
+        elif self.path_weight_input == "endpoints":
+            hidden = endpoint_hidden_width(hidden, path_input_dim, hop_dim, dims.face_lengths)
+            encoder = EndpointEncoder(path_input_dim, hop_dim, hidden, dims.face_lengths)
+        else:  # schema
+            encoder = SchemaEncoder(hop_dim, hidden, dims.face_lengths)
+        gate = nn.Linear(hidden, 1)
+        nn.init.constant_(gate.bias, math.log(model_config.path_weight_init))
+        return encoder, gate
 
     def _knockout(self, face_groups, scope_index, groups, betas, weights, latents, global_node_id):
         """F3 face knockout at evaluation (card 5 U2): every cell with a node in `knockout_nodes`
@@ -625,7 +695,13 @@ class H2SNN(nn.Module):
             if tau is not None:
                 scalars["tau"] = float(tau)
                 scalars.update(self.last_solver_stats)
+            if self.theta_tau_l2 is not None:  # card V4, V4b: layer 2's tau, PCG and log w_f stats
+                scalars["tau_2"] = float(torch.exp(self.theta_tau_l2))
+                if self._last_solve_l2 is not None:
+                    scalars.update({f"{k}_l2": v for k, v in {**self._last_solve_l2.as_dict(),
+                                                               **self._last_solve_info_l2}.items()})
         scalars.update(self.last_path_stats)      # log w_f of the last forward (Part H)
+        scalars.update({f"{k}_l2": v for k, v in self.last_path_stats_l2.items()})
         return scalars
 
     @property
@@ -646,6 +722,11 @@ class H2SNN(nn.Module):
             scalars.append(self.path_gate.bias)
         if self.path_log_weight is not None:
             scalars.append(self.path_log_weight)
+        # Card V4, V4b: layer 2's theta_tau^(2) and the bias of its g, in the same group.
+        if self.theta_tau_l2 is not None:
+            scalars.append(self.theta_tau_l2)
+        if self.path_gate_l2 is not None:
+            scalars.append(self.path_gate_l2.bias)
         return scalars
 
     # ------------------------------------------------------------------ inputs
@@ -661,6 +742,35 @@ class H2SNN(nn.Module):
             return self.identity_embedding.weight  # type: ignore[union-attr]
         return self.identity_embedding.weight[global_node_id]  # type: ignore[union-attr]
 
+    def encode_inputs(self, x: torch.Tensor, node_type: torch.Tensor,
+                      global_node_id: torch.Tensor | None = None
+                      ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(h_anchor, h_geom)`. Default (`model.geom_dropout` None): both are `h0` (one dropout call, one
+        tensor). Card V4, V2: from the encoder's `h_clean` (before its dropout), in this RNG order,
+        `h_anchor = dropout(h_clean, encoder_dropout)`, then `h_geom = dropout(h_clean, geom_dropout)`
+        (skipped at 0); in evaluation both equal `h_clean`."""
+        if self.geom_dropout is None:
+            h0 = self.encode_nodes(x, node_type, global_node_id)
+            return h0, h0
+        h_clean = self.node_encoder(x, node_type, global_node_id,  # type: ignore[misc]
+                                    return_clean=True)
+        h_anchor = nn.functional.dropout(h_clean, self.encoder_dropout, training=self.training)
+        if self.geom_dropout == 0:
+            return h_anchor, h_clean
+        return h_anchor, nn.functional.dropout(h_clean, self.geom_dropout, training=self.training)
+
+    def anchor_weights(self, node_type: torch.Tensor) -> torch.Tensor | None:
+        """Card V4, V3: `[N]` fixed anchor weights `lambda_v = w_t(v) / max_s w_s` (max over the node types
+        present), or None when they are all 1 (the unweighted anchor, computed exactly as before)."""
+        if self.type_anchor_weights is None:
+            return None
+        weights = torch.tensor(self.type_anchor_weights, dtype=torch.float32, device=node_type.device)
+        present = torch.bincount(node_type, minlength=weights.numel()) > 0
+        weights = weights / weights[present].max()
+        if bool((weights[present] == 1.0).all()):
+            return None
+        return weights[node_type]
+
     def geometry_inputs(self, h0: torch.Tensor, edge_index: torch.Tensor,
                         edge_type: torch.Tensor) -> torch.Tensor:
         """The input of the map MLPs: `h0` itself (spec 1.25 Z1, the geometry is a function of the
@@ -672,11 +782,12 @@ class H2SNN(nn.Module):
         """The per-node input of g (spec v1.4 R12): each node's own h0."""
         return h0
 
-    def _path_latent(self, h0: torch.Tensor, group: FaceGroup) -> torch.Tensor | None:
-        """`[P, hidden]` path latent of g, or None (`path_weight_input: uniform`)."""
-        if self.path_encoder is None:
+    def _path_latent(self, h0: torch.Tensor, group: FaceGroup, layer: int = 1) -> torch.Tensor | None:
+        """`[P, hidden]` path latent of g, or None (`path_weight_input: uniform`). `layer` 2: card V4
+        V4b's second g."""
+        encoder = self.path_encoder if layer == 1 else self.path_encoder_l2
+        if encoder is None:
             return None
-        encoder = self.path_encoder
         return checkpoint_if_grad(
             lambda h_in, rel_in: encoder(h_in, group.face_node_index,
                                          self._hop_tokens(group, rel_in)),
@@ -710,13 +821,14 @@ class H2SNN(nn.Module):
         return bound * torch.tanh(logits / bound)
 
     def _path_weights(self, latent: torch.Tensor | None, group: FaceGroup,
-                      like: torch.Tensor) -> torch.Tensor:
+                      like: torch.Tensor, layer: int = 1) -> torch.Tensor:
         """`w_f = exp(L tanh(g(latent_f) / L))` (spec 1.25 Z4, every rung of the C2 ladder); under
         `path_weight_input: uniform`, `exp(L tanh(b / L))`."""
-        if self.path_gate is None:
+        gate = self.path_gate if layer == 1 else self.path_gate_l2
+        if gate is None:
             return torch.exp(self._bounded(self.path_log_weight)).expand(  # type: ignore[arg-type]
                 group.num_faces)
-        logits = self.path_gate(latent).squeeze(-1)
+        logits = gate(latent).squeeze(-1)
         if self.anchored and not bool(torch.isfinite(logits).all()):  # spec v1.16 K5, before exp
             bad = logits[~torch.isfinite(logits)][0]
             raise NonFiniteLogWeightError(float(bad), self._current_epoch)
@@ -738,23 +850,46 @@ class H2SNN(nn.Module):
         """Shared encoder for all three tasks (a graph batch is one disjoint union). `epoch` sets
         the anchored solver's tolerance (fixed schedule; -1 = the final tolerance);
         `global_node_id` maps a batch of scopes to the whole graph's node ids (Part MB)."""
-        h0 = self.encode_nodes(x, node_type, global_node_id)
-        if self.h0_only:
-            return EncodedState(h0=h0, x_star=h0, representation=h0, operator=None)
-        return self._encode_anchored(h0, edge_index, edge_type, face_groups, num_nodes, epoch,
-                                     scope_index, global_node_id)
+        if not self.v4_keys:
+            h0 = self.encode_nodes(x, node_type, global_node_id)
+            if self.h0_only:
+                return EncodedState(h0=h0, x_star=h0, representation=h0, operator=None)
+            return self._encode_anchored(h0, edge_index, edge_type, face_groups, num_nodes, epoch,
+                                         scope_index, global_node_id)
+        # Card V4 (Stage 1: full batch only; mini-batch scopes are a Stage 2 card).
+        if scope_index is not None or global_node_id is not None:
+            raise ValueError(f"model.{', model.'.join(self.v4_keys)} (card V4) refuse mini-batch scopes.")
+        if self.record_solve_state and self.num_solves == 2:
+            raise ValueError("model.num_solves: 2 (V4b) refuses record_solve_state.")
+        h_anchor, h_geom = self.encode_inputs(x, node_type, global_node_id)
+        anchor_weight = self.anchor_weights(node_type)
+        first = self._encode_anchored(h_anchor, edge_index, edge_type, face_groups, num_nodes, epoch,
+                                      scope_index, global_node_id, h_geom=h_geom,
+                                      anchor_weight=anchor_weight)
+        if self.num_solves == 1:
+            return first
+        # V4b: h1 = LN(x*1 + Dropout_cls(GELU(W_mix [x*1, h_anchor] + b_mix))); layer 2 reads h1 as its
+        # anchor and its geometry, same cells, same Lambda; the readout is x*2 alone.
+        x1 = first.x_star
+        mixed = nn.functional.gelu(self.mix(torch.cat([x1, h_anchor], dim=-1)))  # type: ignore[misc]
+        h1 = self.mix_norm(x1 + self.mix_dropout(mixed))
+        second = self._encode_anchored(h1, edge_index, edge_type, face_groups, num_nodes, epoch,
+                                       scope_index, global_node_id, anchor_weight=anchor_weight,
+                                       layer=2)
+        return EncodedState(h0=h_anchor, x_star=second.x_star, representation=second.x_star,
+                            operator=first.operator)
 
     # ------------------------------------------------------------------ v3-B anchored solve
     def _cell_weights(self, h0: torch.Tensor, geometry: torch.Tensor,
-                      groups: tuple[FaceGroup, ...]
+                      groups: tuple[FaceGroup, ...], layer: int = 1
                       ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor | None]]:
         """Per group: `beta_f = w_f m_f`, `w_f = exp(L tanh(g(xi_f) / L))` and g's latent (spec §3.2c,
         1.25 Z4)."""
         path_input = self.path_inputs(h0, geometry)
         betas, weights, latents = [], [], []
         for group in groups:
-            latent = self._path_latent(path_input, group)
-            w = self._path_weights(latent, group, h0)
+            latent = self._path_latent(path_input, group, layer)
+            w = self._path_weights(latent, group, h0, layer)
             beta = w * group.path_weight.to(w.dtype) if group.path_weight is not None else w
             betas.append(beta)
             weights.append(w)
@@ -782,18 +917,26 @@ class H2SNN(nn.Module):
                          edge_type: torch.Tensor, face_groups: tuple[FaceGroup, ...],
                          num_nodes: int, epoch: int,
                          scope_index: ScopeIndex | None = None,
-                         global_node_id: torch.Tensor | None = None) -> EncodedState:
+                         global_node_id: torch.Tensor | None = None,
+                         h_geom: torch.Tensor | None = None,
+                         anchor_weight: torch.Tensor | None = None,
+                         layer: int = 1) -> EncodedState:
         """`Y* = argmin 1/2||x - h0||^2 + tau/2 Y^T L_hat Y` on the three-level energy (R13):
         geometry once from `h0`, cell weights from g, then `AnchoredSolve` on the eliminated
-        operator (fact states only on `E_shared`; `hub_A`: none). Arms: see `model.arm`."""
+        operator (fact states only on `E_shared`; `hub_A`: none). Arms: see `model.arm`.
+        Card V4: `h_geom` (V2) feeds the edge MLP and g instead of `h0`; `anchor_weight` (V3) weights the
+        anchor; `layer` 2 (V4b) uses layer 2's maps, g and theta_tau^(2) (None of them: the default)."""
         tau_stop, range_stop = self.stop_limits
         self._current_epoch = epoch  # for the stop conditions raised inside g (K5)
-        tau_value = float(self.tau().detach())  # type: ignore[union-attr]
+        theta_tau = self.theta_tau if layer == 1 else self.theta_tau_l2
+        node_to_edge = self.node_to_edge if layer == 1 else self.node_to_edge_l2
+        tau_value = float(torch.exp(theta_tau).detach())  # type: ignore[arg-type]
         if tau_value > tau_stop:  # spec §6 stop condition (J10)
             raise TauStopError(tau_value, tau_stop, epoch)
-        geometry = self.geometry_inputs(h0, edge_index, edge_type)
+        geometry_source = h0 if h_geom is None else h_geom
+        geometry = self.geometry_inputs(geometry_source, edge_index, edge_type)
         type_only = self._type_only()
-        sheaf = self.node_to_edge(
+        sheaf = node_to_edge(
             h=geometry, edge_index=edge_index, edge_type=edge_type,
             relation_embeddings=self.relation_embedding.weight, type_only=type_only,
         )
@@ -801,19 +944,23 @@ class H2SNN(nn.Module):
         groups = tuple(group for group in face_groups if group.num_faces > 0)
         arm = self.arm
         cells_in_solve = arm not in ("closure_only", "no_path_cells", "instance_features")
-        betas, weights, latents = self._cell_weights(h0, geometry, groups)
+        betas, weights, latents = self._cell_weights(geometry_source, geometry, groups, layer)
         if weights:
-            if self.training:  # the adaptive proposal's input for the next epoch (Part H3)
+            if self.training and layer == 1:  # the adaptive proposal's input for the next epoch (Part H3)
                 self.last_path_weights = tuple(w.detach() for w in weights)
             with torch.no_grad():
                 log_w = torch.cat(weights).log()
                 log_w_range = float(log_w.max() - log_w.min())
-                self.last_path_stats = {"path_log_w_max": float(log_w.max()),
-                                        "path_log_w_mean": float(log_w.mean()),
-                                        "path_log_w_range": log_w_range}
+                path_stats = {"path_log_w_max": float(log_w.max()),
+                              "path_log_w_mean": float(log_w.mean()),
+                              "path_log_w_range": log_w_range}
+                if layer == 1:
+                    self.last_path_stats = path_stats
+                else:
+                    self.last_path_stats_l2 = path_stats
             if log_w_range > range_stop:  # spec §6 stop condition (J10)
                 raise LogWeightRangeStopError(log_w_range, range_stop, epoch)
-        if not self.training:
+        if not self.training and layer == 1:
             self.last_cell_betas = tuple(b.detach() for b in betas)
         if self.knockout_nodes:
             face_groups, scope_index, groups, betas, weights, latents = self._knockout(
@@ -829,8 +976,8 @@ class H2SNN(nn.Module):
         device = h0.device
 
         identity_maps = self.identity_maps
+        block_maps = self.stalk_dim is not None  # card V4, V1
         d_stalk = self.d
-        node_to_edge = self.node_to_edge
         free_cell_maps = self.free_cell_maps
 
         def build(scale: torch.Tensor, *factors_and_rest: torch.Tensor) -> EliminatedOperator:
@@ -838,6 +985,11 @@ class H2SNN(nn.Module):
                 rest = factors_and_rest
                 pair = EdgeMapPair(src=IdentityMapOperator(scale, d_stalk),
                                    tgt=IdentityMapOperator(scale, d_stalk))
+            elif block_maps:  # card V4, V1: (scale, instance blocks, frames)
+                instance, frames = factors_and_rest[:2]
+                rest = factors_and_rest[2:]
+                pair = node_to_edge.operators(BlockFactors(scale, instance, frames), edge_type,
+                                              type_only)
             else:
                 rotation, subspaces, frames = factors_and_rest[:3]
                 rest = factors_and_rest[3:]
@@ -868,6 +1020,8 @@ class H2SNN(nn.Module):
 
         if identity_maps:
             params = (maps.src.scale, *betas, *free_params)
+        elif block_maps:
+            params = (factors.scale, factors.instance, factors.frames, *betas, *free_params)
         else:
             params = (factors.scale, factors.rotation, factors.subspaces, factors.frames, *betas,
                       *free_params)
@@ -890,22 +1044,34 @@ class H2SNN(nn.Module):
         # evaluation draw is the same one as the stored solution's, not only the same shape.
         draw_key = _draw_key(edge_index, groups)
         y0 = None
-        if (not self.training and scope_index is None and self._warm_start is not None
-                and self._warm_start.shape == (rows, h0.size(-1))
-                and self._warm_start.device == device
-                and _same_draw(self._warm_start_key, draw_key)):
-            y0 = self._warm_start  # the evaluation draw is fixed: warm start from the last epoch
+        if layer == 1:
+            if (not self.training and scope_index is None and self._warm_start is not None
+                    and self._warm_start.shape == (rows, h0.size(-1))
+                    and self._warm_start.device == device
+                    and _same_draw(self._warm_start_key, draw_key)):
+                y0 = self._warm_start  # the evaluation draw is fixed: warm start from the last epoch
+        elif not self.training and scope_index is None:  # card V4, V4b: layer 2's own warm start per draw
+            for key, stored in self._warm_start_l2:
+                if (stored.shape == (rows, h0.size(-1)) and stored.device == device
+                        and _same_draw(key, draw_key)):
+                    y0 = stored
+                    break
         stats = SolveStats()
         try:
-            y_star = anchored_solve(build, h0, self.theta_tau, params, tolerance, max_iterations,
-                                    stats, y0=y0, scope_rows=scope_rows, num_scopes=num_scopes)
+            y_star = anchored_solve(build, h0, theta_tau, params, tolerance, max_iterations,
+                                    stats, y0=y0, scope_rows=scope_rows, num_scopes=num_scopes,
+                                    anchor_weight=anchor_weight)
         except PCGConvergenceError as exc:  # T_max: name the epoch and the limit (K5), re-raise
             exc.condition, exc.value, exc.limit, exc.epoch = (
                 "T_max", float(max_iterations), float(max_iterations), epoch)
             raise
         if not self.training and scope_index is None:
-            self._warm_start = y_star.detach()
-            self._warm_start_key = draw_key
+            if layer == 1:
+                self._warm_start = y_star.detach()
+                self._warm_start_key = draw_key
+            else:
+                kept = [(k, v) for k, v in self._warm_start_l2 if not _same_draw(k, draw_key)]
+                self._warm_start_l2 = (kept + [(draw_key, y_star.detach())])[-_MAX_WARM_STARTS_L2:]
         if self.record_solve_state and not self.training:
             self.last_solve_state = SolveSnapshot(
                 build=build, params=tuple(p.detach() for p in params), y_star=y_star.detach(),
@@ -915,9 +1081,8 @@ class H2SNN(nn.Module):
         parts = [x_star, h0] if self.ego_head else [x_star]
         if arm == "instance_features":
             parts.append(self._instance_features(h0, maps, edge_index, groups, betas, num_nodes))
-        tau = self.tau().detach()  # type: ignore[union-attr]
-        self._last_solve = stats
-        self._last_solve_info = {
+        tau = torch.exp(theta_tau).detach()  # type: ignore[arg-type]
+        solve_info = {
             "solver_tolerance": tolerance,
             "num_path_facts": float(complex_.num_path_facts),
             "num_shared_facts": float(complex_.num_shared_facts),
@@ -925,6 +1090,12 @@ class H2SNN(nn.Module):
             "num_cells": float(complex_.num_cells),
             "eliminated_share": (1.0 - num_states / complex_.num_facts) if complex_.num_facts else 0.0,
         }
+        if layer == 1:
+            self._last_solve = stats
+            self._last_solve_info = solve_info
+        else:
+            self._last_solve_l2 = stats
+            self._last_solve_info_l2 = solve_info
         state = AnchoredState(maps=maps, path_weights=tuple(weights), tau=tau, stats=stats,
                               layout_rows=(num_nodes, num_states, complex_.num_cells))
         return EncodedState(h0=h0, x_star=x_star, representation=torch.cat(parts, dim=-1),
@@ -977,6 +1148,11 @@ def solved_system_scope_rows(scope_index: ScopeIndex, complex_: "IncidenceComple
         parts.extend(cells for group, cells in zip(face_groups, scope_index.cell)
                      if group.num_faces > 0)
     return torch.cat(parts)
+
+
+#: Card V4, V4b: evaluation warm starts kept for layer 2 (one per evaluation draw; the NC trainer swaps
+#: layer 1's per draw, `trainer.averaged_eval_logits`).
+_MAX_WARM_STARTS_L2 = 16
 
 
 def _draw_key(edge_index: torch.Tensor, groups: tuple[FaceGroup, ...]) -> tuple:
