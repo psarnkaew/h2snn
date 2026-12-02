@@ -2,26 +2,26 @@
 
 Ported from card BOT's tuner (`wp-bot` 937f742, `scripts/run_h2snn_test_tuning.py`) with these changes (card
 `docs/winplan/card_V4_stage1b.md`):
-- the sweep objective is `val_mean3`, the mean over seeds 0, 1, 2 of each run's validation selection score at its
-  selected checkpoint (NC `val_smoothed_score` (`val_macro_f1` without smoothing), LP `val_auroc`), maximised;
-  `test_mean3` (NC `test_macro_f1`, LP `test_random_auroc`) is logged beside it and is never used for selection;
+- (2026-12-02 revision) one trial = one run on seed 0, as the protocol tuner; the sweep objective is `val_mean1`, that
+  run's validation selection score at its selected checkpoint (NC `val_smoothed_score` (`val_macro_f1` without smoothing), LP `val_auroc`), maximised;
+  `test_mean1` (NC `test_macro_f1`, LP `test_random_auroc`) is logged beside it and is never used for selection;
 - the search space is the control's: `scripts/run_h2snn_wandb_tuning.build_sweep_config` with the control base config
   (NC cells: the card-23 regularisation-pack space; LP: the spec 1.30 LP space), plus the arm's extra keys;
 - the arm's switches are fixed in the base config (`ARMS`); the space and the protocol (epochs, patience, checkpoint
   rule, evaluation draws, LP head) are not otherwise changed;
-- the Stage 1 runs (control configuration with the arm's switches, seeds 0-2) can be imported as trials
+- the Stage 1 runs (control configuration with the arm's switches, seed 0) can be imported as trials
   (`import`), outside the W&B sweep, as BOT's `base` trial was;
-- `final` confirms the best trial by `val_mean3` on more seeds, reusing seeds 0-2 of that trial.
+- `final` confirms the best trial by `val_mean1` on seeds 1-4, reusing its seed-0 run (5-seed mean).
 
-One trial = one configuration trained on seeds 0, 1, 2 (3 `scripts/train_h2snn.py` processes in parallel on one GPU).
+One trial = one configuration trained on seed 0 (one `scripts/train_h2snn.py` process).
 A failed trial (stop condition, T_max, non-finite, OOM, invalid configuration) reports no objective and is recorded.
 Every trial appends one JSON line to `<out>/results_v4.jsonl`.
 
 Subcommands (all take --out, the sweep directory):
-  create  --config BASE.yaml --cell acm|dblp|imdb|imdb_ma --arm T-V1|T-V2|T-V3|T-V4b|T-V1V4b [--run_cap N]
-  import  --runs DIR_SEED0 DIR_SEED1 DIR_SEED2 --trial_id ID      a finished run triple (Stage 1) as a trial
+  create  --config BASE.yaml --cell acm|dblp|imdb|imdb_ma --arm T-control|T-V2|T-V3|T-V4b|T-V1V4b [--run_cap N]
+  import  --runs DIR_SEED0 --trial_id ID                          a finished seed-0 run (Stage 1 / wave C) as a trial
   agent   [--count N]                                            one W&B agent: trials until the sweep's run_cap
-  final   --seeds 3 4                                            best trial by val_mean3 on these extra seeds
+  final   [--seeds 1 2 3 4]                                      best trial by val_mean1 on these extra seeds
 """
 from __future__ import annotations
 
@@ -47,10 +47,12 @@ from scripts.run_h2snn_wandb_tuning import build_sweep_config as control_sweep_c
 from scripts.run_h2snn_wandb_tuning import load_raw_config  # noqa: E402
 from src.baselines.search_grids import HIDDEN  # noqa: E402
 
-OBJECTIVE = "val_mean3"
-TEST_MEAN = "test_mean3"
-TRIAL_SEEDS: tuple[int, ...] = (0, 1, 2)
-RUN_CAP = 30
+# 2026-12-02 revision (author): one trial = one run on seed 0, as the protocol tuner (TUNING_SEED = 0); the objective
+# is that run's validation score; 100 trials per sweep.
+OBJECTIVE = "val_mean1"
+TEST_MEAN = "test_mean1"
+TRIAL_SEEDS: tuple[int, ...] = (0,)
+RUN_CAP = 100
 RESULTS_NAME = "results_v4.jsonl"
 BRAKE_FAILURES = 6  # as BOT: agents stop when a sweep has this many failed trials and no successful one
 CELLS = ("acm", "dblp", "imdb", "imdb_ma")
@@ -59,7 +61,6 @@ CELLS = ("acm", "dblp", "imdb", "imdb_ma")
 ARMS: dict[str, dict[str, Any]] = {
     # the v3b control (no v4 switch) re-tuned on the same space (author, 2026-12-02)
     "T-control": {"switches": {}, "extra": {}},
-    "T-V1": {"switches": {"sheaf_stalk_dim": 4}, "extra": {}},
     "T-V2": {"switches": {}, "extra": {"geom_dropout": {"values": [0.0, 0.2, 0.5, 0.8]}}},
     "T-V3": {"switches": {"featureless_init": "type_only"},
              "extra": {"featureless_anchor_weight": {"values": [1.0, 0.2, 0.05]}}},
@@ -276,7 +277,7 @@ def read_results(out: Path) -> list[dict[str, Any]]:
 
 
 def select_best(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The trial with the highest `val_mean3` (sweep and imported trials; never a confirmation record)."""
+    """The trial with the highest `val_mean1` (sweep and imported trials; never a confirmation record)."""
     ok = [r for r in rows if not r.get("failed") and r.get("source") != "final" and OBJECTIVE in r]
     return max(ok, key=lambda r: r[OBJECTIVE]) if ok else None
 
@@ -299,13 +300,13 @@ def cmd_create(args: argparse.Namespace) -> None:
     with (out / "sweep.json").open("w", encoding="utf-8") as handle:
         json.dump({"cell": args.cell, "arm": args.arm, "sweep_id": sweep_id, "wandb_project": args.wandb_project,
                    "wandb_entity": args.wandb_entity, "base_config": Path(args.config).name, "raw_base": raw_base,
-                   "sweep_config": sweep_config, "selection": "val_mean3 (validation only)",
+                   "sweep_config": sweep_config, "selection": "val_mean1 = seed-0 validation score (validation only)",
                    "created": time.strftime("%Y-%m-%dT%H:%M:%S")}, handle, indent=2)
     print(f"sweep {args.arm} {args.cell}: {len(sweep_config['parameters'])} parameters, run_cap {args.run_cap}")
 
 
 def cmd_import(args: argparse.Namespace) -> None:
-    """A finished run triple (seeds 0, 1, 2 of one configuration) as a trial outside the sweep."""
+    """A finished seed-0 run of one configuration as a trial outside the sweep."""
     sweep = _load_sweep(args.out)
     if any(r.get("trial_id") == args.trial_id for r in read_results(args.out)):
         print(f"{args.trial_id} already recorded"); return
@@ -359,7 +360,7 @@ def cmd_agent(args: argparse.Namespace) -> None:
                 log[f"{key}/test"] = r["test"]
                 log[f"{key}/best_epoch"] = r["best_epoch"]
             wandb.log(log)
-            print(f"trial {trial_id}: val mean3 {record[OBJECTIVE]:.4f} ({record['trial_seconds']:.0f} s)", flush=True)
+            print(f"trial {trial_id}: val {record[OBJECTIVE]:.4f} ({record['trial_seconds']:.0f} s)", flush=True)
 
     wandb.agent(sweep["sweep_id"], function=objective, count=args.count, project=sweep["wandb_project"],
                 entity=sweep.get("wandb_entity") or None)
@@ -403,12 +404,13 @@ def main(argv: list[str] | None = None) -> None:
             s.add_argument("--wandb_project", default="h2snn_v4")
             s.add_argument("--wandb_entity", default="")
         if name == "import":
-            s.add_argument("--runs", nargs=3, required=True, help="run directories of seeds 0, 1, 2")
+            s.add_argument("--runs", nargs=len(TRIAL_SEEDS), required=True,
+                           help="run directories of the trial seeds (seed 0)")
             s.add_argument("--trial_id", required=True)
         if name == "agent":
             s.add_argument("--count", type=int, default=None)
         if name == "final":
-            s.add_argument("--seeds", type=int, nargs="+", default=[3, 4])
+            s.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3, 4])
     args = p.parse_args(argv)
     {"create": cmd_create, "import": cmd_import, "agent": cmd_agent, "final": cmd_final}[args.cmd](args)
 
