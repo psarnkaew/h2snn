@@ -442,3 +442,4 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - Kept: 9645529 (BOT round-1 finals) and 9645515 (PUB baselines).
   - `t4_auto.py`: `H2SNN_HOLD = True` (backup `.bak_hold1201b`).
   - The baseline jobs got `qalter -p -100`, so new jobs submitted at the default priority start before them. There is no hard GPU cap.
+- **2026-12-02: t4_auto now runs from cron.** The looping driver had died again; its last pass was 2026-12-01 22:42. The author installed `*/30 * * * * t4_auto_once.sh` (one pass per run, flock, reserve 300; log `$OPS/t4_auto_driver.log`). Before that, a manual pass at 13:42 submitted 9652239 (PDNS CSNN NC finals) and 9652240 (LastFM CSNN LP finals). A test run at 13:50 returned IDLE.
