@@ -459,3 +459,7 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - The balance rose from 152 to 683 at 00:30 (cause not checked; likely V4 deposits released).
   - Measured before the decision (W&B): H-Pokec U–U LP epochs ≈ 2.5–3.2 h (GCN 0.868 → 0.878 val AUROC over 6 epochs); NSD H-Pokec NC ≈ 10 min/epoch at d = 3, B = 1024 (119 epochs in 19 h, not stopped), and over 18 h without finishing epoch 0 at d = 5, B = 32.
   - Card GS: `docs/H2S-NN_cardGS_card.md`; branch `card-gpusample` `c4e4804`; probe job 9659662.
+- **2026-12-03 ~04:00: card GS failed on speed; large NC released on the CPU sampler** (rule 3, agreed with the model session under the author's delegation).
+  - Probe 9659662: the GPU sampler is 10.3× (H-Pokec), 4.7× (ogbn-mag) and 6.1× (PDNS) slower than the CPU sampler with 6 workers. CPU mean 0.03–0.1 s/batch, so sampling is not the bottleneck of these trials. Details: `docs/H2S-NN_cardGS_card.md`.
+  - `t4_auto.py`: the six datasets were removed from `PAUSED`; NSD × {ogbn-mag, oag-cs, oag-eng, pdns, h-pokec} NC were added to `NA_TOKENS` (paused, not dropped; author decides). Backup `.bak_gs`.
+  - The 02:00 cron pass had already resubmitted the cancelled lines: 9659595 (PDNS CSNN seeds 0–4), 9659596 (NSD IEEE-CIS-G, HiNormer oag-cs, CSNN and H2SGNN ogbn-mag), 9659597 (ChebNetII and H2SGNN H-Pokec), 9659598 (CSNN, GAT, NSD H-Pokec). So the pause was not in effect for that pass; cause not established. 9659598 task 3 (NSD H-Pokec) was deleted at 04:00.

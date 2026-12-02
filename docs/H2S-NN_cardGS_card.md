@@ -48,5 +48,19 @@
    - "N/A (compute)" (draft AI3) is used only if NSD still does not fit after this check.
 - **Spec 1.36 (AI2 sampler, AI3 NSD):** drafted by the model session. It is written into the spec only after the author confirms in that session. Runs do not depend on it.
 
-## Results
-(filled after 9659662)
+## Results (probe 9659662, H100, 16 cores, batch 256, GCN fan-out, 64 batches after 4 warm-up)
+
+| Dataset | GPU s/batch | CPU 6 workers s/batch (mean / median) | GPU vs CPU | Nodes per type, max diff | Edges per relation, max diff | Peak GPU |
+|---|---|---|---|---|---|---|
+| H-Pokec | 1.008 | 0.098 / 0.009 | 10.3× slower | 1.9 % | 5.9 % (2 relations > 5 %, mean +2.8 %) | 0.61 GiB |
+| ogbn-mag | 0.349 | 0.075 / 0.0003 | 4.7× slower | 0.1 % | 0.5 % | 0.38 GiB |
+| PDNS | 0.162 | 0.026 / 0.007 | 6.1× slower | 0.0 % | 1.7 % | 0.61 GiB |
+
+- The unit test did not run: `pytest` is not installed in `h2snn-b` on TSUBAME.
+- **Verdict: fail (rule 1, speed).** The GPU sampler is 4.7–10× slower than the CPU sampler with 6 workers. It runs Python per hop and per type, with many small kernels and host syncs. The distribution matches on ogbn-mag and PDNS. H-Pokec is slightly high on edges (+2.8 % mean); not investigated, since the card stops here.
+- **Main finding:** with 6 workers, sampling costs only 0.03–0.1 s per batch on average, and the median is about 0 because workers prefetch. Sampling is **not** the bottleneck of these trials. The time goes to model compute and evaluation. So neither GPU sampling nor more CPU (`node_q`) would shorten them much. (The old "24 of 28 s" PDNS figure was measured with 0 workers, before card 21.)
+- **Action (rule 3, 2026-12-03 ~04:00):**
+  - The six datasets are released on the CPU sampler.
+  - NSD on the 5 large NC cells stays out (`NA_TOKENS`), for the author to decide. NSD H-Pokec task 9659598.3 was deleted.
+  - Note: the 02:00 cron pass had already resubmitted the cancelled lines (9659595 PDNS CSNN seeds, 9659596, 9659597, 9659598). The `PAUSED` edit was not in effect for that pass; the cause is not established.
+- Branch `card-gpusample` is kept, not merged. Nothing uses it.
