@@ -1,0 +1,39 @@
+# Card GS: GPU sampling for the H2GB node-classification baselines
+
+**Written for:** the author, the model session (spec owner) and whoever reviews the code.
+**Status:** draft, ops session, 2026-12-03. Author go: "cancel the queued large-graph NC jobs, implement GPU sampling, write the card, fast". Not merged. Spec unchanged.
+
+## Why
+- Large H2GB NC cells (ogbn-mag, oag-cs, oag-eng, IEEE-CIS-G, PDNS, H-Pokec) are slow, and several cannot finish one trial in the 24 h job limit.
+- Measured: PDNS GCN spends about 24 s of a 28 s epoch in sampling (§13, job 9550269). Card A found H-Pokec CPU-sampler-bound (1.19× from its other change).
+- `gpu_1` gives about 6 loader workers.
+- Card 14 moved H2S-NN's own sampler to the GPU: 10.2× on mag-year, 12.4× on PDNS.
+- The baselines still use H2GB's CPU sampler: PyG `HGTLoader`, which calls `torch_sparse.hgt_sample`.
+- 2026-12-03 01:40: the queued large NC jobs were cancelled (9652239, 9656747, 9656748, 9658868), and the six datasets were added to `PAUSED` in `t4_auto`.
+
+## What (branch `card-gpusample`, from `v3b` `fe25277`; commit `c4e4804`)
+- `src/baselines/gpu_hgt_sampler.py`: `GpuHGTSampler`, a drop-in for PyG's `HGTSampler`.
+  - It reproduces torch_sparse 0.6.18 `hgt_sample_cpu` on CUDA:
+    - budget `+1/deg` per unsampled in-neighbour;
+    - more than 50 in-neighbours: a uniform 50 of them and `+1/50` each;
+    - per hop and type, `num_samples` drawn without replacement with probability ∝ budget² (Gumbel top-k; the C++ code uses `multinomial`, same distribution);
+    - adjacency among the sampled nodes, with the same 50 cap;
+    - the C++ edge-id quirk is kept.
+  - Output goes back to the CPU, so features, `filter_hetero_data` and the batch format are unchanged.
+  - The CSC lives on the GPU once per graph.
+- `src/baselines/minibatch.py` `hgt_loader`: when `H2SNN_GPU_SAMPLER=1`, workers are set to 0 and the sampler is swapped. Default off, so the default path is bit-identical.
+- `tests/test_gpu_hgt_sampler.py`: one test. On a small hetero graph with a >50-degree hub, the inclusion frequency of every node over 4,000 draws matches the CPU sampler within 0.04, plus structural checks. CUDA only.
+- `scripts/tsubame/probe_gpu_sampler.py`: seconds per batch, mean nodes per type and edges per relation, and peak GPU memory, CPU (6 workers) vs GPU, on the real training loader.
+
+## Protocol consequence
+- Same sampling distribution, different random draws. A cell run with the GPU sampler is not bit-identical to the CPU runs.
+- If adopted, the spec must say which cells use it. For example, every cell tuned after the switch, with the sampler named in the appendix.
+- Cells already done stay on the CPU sampler. Mixing is a model-session/author decision.
+
+## Steps
+1. Probe job 9659662 (gpu_1, ≤2 h): the test, then CPU vs GPU on H-Pokec, ogbn-mag, PDNS at batch 256 (GCN fan-out).
+2. If the GPU is clearly faster and the node/edge means match: one real trial of one cell in both modes, comparing epoch time and validation score.
+3. Author + model session: spec text, which cells, then release the paused datasets.
+
+## Results
+(filled after 9659662)

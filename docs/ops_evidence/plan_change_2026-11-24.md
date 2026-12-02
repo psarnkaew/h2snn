@@ -452,3 +452,10 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - Dashboard v54: every unfinished LP row of H-Pokec U–U, ogbn-mag P–P and Freebase B–B (including the H2S-NN rows) is N/A with the note "Omitted (author 2026-12-02)".
   - The reason: one LP epoch on H-Pokec U–U takes about 3 h (W&B history of the GCN run), so one trial exceeds the 24 h limit. ogbn-mag P–P and Freebase B–B were never run.
   - The spec and Table 2 change belongs to the model session. Handoff for a new ops session: `docs/handoff_ops_2026-12-03.md`.
+- **2026-12-03 01:40: large-graph NC paused; GPU sampling tried (card GS)** (author: cancel the queued large-dataset NC jobs except the running one; implement GPU sampling).
+  - Cancelled (all waiting, none started): 9652239 (PDNS CSNN final seeds 0–4), 9656747 (NSD IEEE-CIS-G, HiNormer oag-cs, CSNN and H2SGNN ogbn-mag), 9656748 (ChebNetII and H2SGNN H-Pokec), 9658868 (H-Pokec rerun leg, submitted by cron 00:30).
+  - Not touched: 9652240 (LastFM CSNN LP seeds), 9659142 (Hetero²Net LastFM; 9645698 task 2 hit h_rt at 00:46 and cron resubmitted it), the V4 jobs.
+  - `t4_auto.py`: ogbn-mag, oag-cs, oag-eng, ieee-cis-g, pdns, h-pokec added to `PAUSED` (lab = TSUBAME copy).
+  - The balance rose from 152 to 683 at 00:30 (cause not checked; likely V4 deposits released).
+  - Measured before the decision (W&B): H-Pokec U–U LP epochs ≈ 2.5–3.2 h (GCN 0.868 → 0.878 val AUROC over 6 epochs); NSD H-Pokec NC ≈ 10 min/epoch at d = 3, B = 1024 (119 epochs in 19 h, not stopped), and over 18 h without finishing epoch 0 at d = 5, B = 32.
+  - Card GS: `docs/H2S-NN_cardGS_card.md`; branch `card-gpusample` `c4e4804`; probe job 9659662.
