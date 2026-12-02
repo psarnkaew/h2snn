@@ -8,6 +8,17 @@ Read `docs/winplan/README_rules.md`, `docs/winplan/card_V4.md` and your Stage 1 
 - **Analysis dir:** `V4/` (sub-folder `tune/`).
 - **Machine:** TSUBAME gpu_1.
 
+## 2026-12-02 revision (author; supersedes §§1-3 where they differ)
+- **Trials follow the protocol tuner** (`run_h2snn_wandb_tuning.py:114-115`). One trial = one run on seed 0 (`TUNING_SEED = 0`). The objective is that run's validation score: NC `val_smoothed_score`, LP `val_auroc`. Test is logged, never used for selection. There is no 3-seed trial.
+- **100 trials per sweep** (the control's budget). The best trial by validation then runs on seeds 0–4 (`FINAL_SEEDS`). The §4 rule uses these 5-seed means.
+- **Arms:**
+  - T-V1 is dropped.
+  - T-control is added: v3b with no switch, the same new space, 100 trials, started from the wave-C seed-0 run.
+  - The arms are T-control, T-V2, T-V3, T-V4b and T-V1V4b: 5 arms × 4 cells = 20 sweeps.
+- **`d` ∈ {16, 32, 64, 128, 256} on every cell** (baselines' HIDDEN grid). Weight decay (the shared grid, up to 0.8) and the LP decoder {dot, distmult} are unchanged.
+- **Start trial.** Each sweep's start trial is its Stage 1 (or wave C) seed-0 run, imported.
+- **Cut-off:** 2026-12-11 00:00 JST. A sweep that has not reached 100 trials by then confirms its best completed trial.
+
 ## 0. Binding rules
 1. **Validation objective only.** The sweep objective is the mean validation score of the trial's seeds. It is never test and never BOT's `test_macro_f1_mean3`. Test is logged per trial and reported, labelled "not used for selection".
 2. **One architecture per arm.** An arm's switches are the same on every cell. The hyperparameters are tuned per cell, as for the control. Model v4 will still be **one** arm, chosen by §4.
