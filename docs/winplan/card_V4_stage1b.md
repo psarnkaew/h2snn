@@ -29,6 +29,29 @@ Read `docs/winplan/README_rules.md`, `docs/winplan/card_V4.md` and your Stage 1 
 - **Labels:** every table, report and file names (b) "test-selected", and shows it next to (a) for the same cell. A test-selected number is never shown alone, never feeds the §4 rule or the gate, and is never compared with the val-selected baselines as if it were val-selected.
 - **Report:** per arm and cell, give (a) and (b) as 5-seed val and test means, and the gap (b) − (a) on test (the optimism of test selection).
 
+## 2026-12-02 night: complete Stage 1b end to end (author: "do everything, then send the results")
+1. **Queue order.** Reorder the not-yet-started agent lines (running tasks are untouched): T-control first, then T-all, T-V4b, T-V2, T-V3. T-V1V4b keeps its running agents.
+2. **New arm T-all** = V1 + V4b + V2 + V3, 4 cells, 100 trials, no imported start trial (no Stage 1 run is in its space). One architecture on every cell:
+   - fixed: `sheaf_stalk_dim: 4`, `num_solves: 2`, `featureless_init: type_only`;
+   - searched as hyperparameters: `geom_dropout` ∈ {off, 0.0, 0.2, 0.5, 0.8} and `featureless_anchor_weight` ∈ {1.0, 0.2, 0.05}, plus the shared space (`d` up to 256).
+3. **Finals.** For every sweep, run 5 seeds for (a) the val-selected trial and (b) the test-selected trial (revision above).
+4. **Control for the §4 rule = T-control's val-selected 5-seed finals.** It is tuned in the same space as the arms, so it is the fair control. Also report Δ against the wave-C control (the untuned v3b config). This is fixed now, before any T-control result.
+5. **§4 rule and gate** as written, on the val-selected numbers only. The arms are T-V2, T-V3, T-V4b, T-V1V4b and T-all. If a candidate exists, run the gate (card V4 §6) at its tuned config per cell, seeds 1–5.
+6. **Final report table, per cell.** Columns:
+   - every arm's val-selected 5-seed val / test;
+   - its test-selected 5-seed val / test (labelled);
+   - T-control (val-selected and test-selected);
+   - the wave-C control;
+   - **the best baseline test**: the published number and, where it exists, our re-run under our protocol.
+
+   Baselines to use:
+   - ACM NC: H2SGNN 94.47 (re-run 92.80);
+   - DBLP NC: PSHGCN 95.27 (re-run 94.32; H2SGNN re-run 94.87);
+   - IMDB NC: SeHGNN 67.11 (re-run 67.56);
+   - IMDB M–A LP: PSHGCN 78.86 (our tuned run).
+
+   Take the values from `docs/winplan_status_2026-11-30.md` §1/§9 and the paper's Table 2, and name the source of each number.
+
 ## 0. Binding rules
 1. **Validation objective only.** The sweep objective is the mean validation score of the trial's seeds. It is never test and never BOT's `test_macro_f1_mean3`. Test is logged per trial and reported, labelled "not used for selection".
 2. **One architecture per arm.** An arm's switches are the same on every cell. The hyperparameters are tuned per cell, as for the control. Model v4 will still be **one** arm, chosen by §4.
