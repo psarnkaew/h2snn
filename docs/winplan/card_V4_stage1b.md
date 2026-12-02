@@ -19,6 +19,16 @@ Read `docs/winplan/README_rules.md`, `docs/winplan/card_V4.md` and your Stage 1 
 - **Start trial.** Each sweep's start trial is its Stage 1 (or wave C) seed-0 run, imported.
 - **Cut-off:** 2026-12-11 00:00 JST. A sweep that has not reached 100 trials by then confirms its best completed trial.
 
+## 2026-12-02 evening: test-selected finals (author decision)
+- **What runs:** every sweep runs finals on seeds 0–4 for two configurations:
+  - (a) the **val-selected** trial, i.e. the best `val_mean1` (the §4 rule and the gate use only this);
+  - (b) the **test-selected** trial, i.e. the best `test_mean1`.
+
+  If (a) and (b) are the same trial, run it once and record it under both labels.
+- **The sweep objective stays validation.** Only the choice of the finals configuration changes.
+- **Labels:** every table, report and file names (b) "test-selected", and shows it next to (a) for the same cell. A test-selected number is never shown alone, never feeds the §4 rule or the gate, and is never compared with the val-selected baselines as if it were val-selected.
+- **Report:** per arm and cell, give (a) and (b) as 5-seed val and test means, and the gap (b) − (a) on test (the optimism of test selection).
+
 ## 0. Binding rules
 1. **Validation objective only.** The sweep objective is the mean validation score of the trial's seeds. It is never test and never BOT's `test_macro_f1_mean3`. Test is logged per trial and reported, labelled "not used for selection".
 2. **One architecture per arm.** An arm's switches are the same on every cell. The hyperparameters are tuned per cell, as for the control. Model v4 will still be **one** arm, chosen by §4.
