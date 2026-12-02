@@ -447,3 +447,8 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - **P cells keep the paper value** (author: "a cell marked P uses the paper's value; no tuning"). The new `$OPS/post_winplan.py` runs after the win-plan `dash_winplan.py` and restores the 9 card PUB rows to their Published-number value; the re-run value stays in the note for information. Dashboard v53.
   - **Points:** balance 152, deposit 1,526. The deposit holds the win-plan V4 job chain (9651430 with 29 tasks running; 9656983–9656994 at 17 × 12 h each, mostly hold-queued). With the 300 reserve, t4_auto now WAITs: the 7 H-Pokec legs need 26.9 points and the budget is −147.9.
   - **Workers on gpu_1:** a gpu_1 task gets 8 slots, so the activate hook gives about 6 loader workers (nproc − 2), the same as the old default.
+- **2026-12-03 00:05: large-graph link prediction cut** (author: "cut link prediction on the large graphs for now").
+  - `t4_auto.py`: `h-pokec_uu` added to `PAUSED` (backup `.bak_biglp`). No H-Pokec LP job was in the queue; the dry run plans no H-Pokec LP line.
+  - Dashboard v54: every unfinished LP row of H-Pokec U–U, ogbn-mag P–P and Freebase B–B (including the H2S-NN rows) is N/A with the note "Omitted (author 2026-12-02)".
+  - The reason: one LP epoch on H-Pokec U–U takes about 3 h (W&B history of the GCN run), so one trial exceeds the 24 h limit. ogbn-mag P–P and Freebase B–B were never run.
+  - The spec and Table 2 change belongs to the model session. Handoff for a new ops session: `docs/handoff_ops_2026-12-03.md`.
