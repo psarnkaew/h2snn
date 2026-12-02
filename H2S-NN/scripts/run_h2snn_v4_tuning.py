@@ -54,7 +54,14 @@ TEST_MEAN = "test_mean1"
 TRIAL_SEEDS: tuple[int, ...] = (0,)
 RUN_CAP = 100
 RESULTS_NAME = "results_v4.jsonl"
-BRAKE_FAILURES = 6  # as BOT: agents stop when a sweep has this many failed trials and no successful one
+BRAKE_FAILURES = 6
+# The W&B sweep's own run_cap counts crashed runs (a trial killed by h_rt or preemption). The trial cap is therefore
+# enforced here, on recorded trials only (finished, or failed with a record), plus live claims of running trials;
+# the W&B run_cap is set to WANDB_CAP_FACTOR x the trial cap so it never stops the sweep first.
+WANDB_CAP_FACTOR = 3
+CLAIMS_DIR = "claims"
+DEADLINE_MARGIN_S = 600  # the agent does not start a trial that would end later than the deadline minus this
+TRIAL_TIME_FACTOR = 1.3  # as BOT: agents stop when a sweep has this many failed trials and no successful one
 CELLS = ("acm", "dblp", "imdb", "imdb_ma")
 
 # Card V4 Stage 1b §2: fixed switches and extra search keys per arm.
@@ -292,7 +299,8 @@ def cmd_create(args: argparse.Namespace) -> None:
     if (out / "sweep.json").exists():
         raise SystemExit(f"{out / 'sweep.json'} exists; refusing to create a second sweep")
     raw_base = arm_base(load_raw_config(args.config), args.arm)
-    sweep_config = build_sweep_config(raw_base, args.arm, f"v4_{args.arm}_{args.cell}_val", args.run_cap)
+    sweep_config = build_sweep_config(raw_base, args.arm, f"v4_{args.arm}_{args.cell}_val",
+                                      WANDB_CAP_FACTOR * args.run_cap)
     import wandb  # type: ignore[import-not-found]
 
     sweep_id = wandb.sweep(sweep_config, project=args.wandb_project, entity=args.wandb_entity or None)
@@ -300,7 +308,7 @@ def cmd_create(args: argparse.Namespace) -> None:
     with (out / "sweep.json").open("w", encoding="utf-8") as handle:
         json.dump({"cell": args.cell, "arm": args.arm, "sweep_id": sweep_id, "wandb_project": args.wandb_project,
                    "wandb_entity": args.wandb_entity, "base_config": Path(args.config).name, "raw_base": raw_base,
-                   "sweep_config": sweep_config, "selection": "val_mean1 = seed-0 validation score (validation only)",
+                   "trial_cap": int(args.run_cap), "sweep_config": sweep_config, "selection": "val_mean1 = seed-0 validation score (validation only)",
                    "created": time.strftime("%Y-%m-%dT%H:%M:%S")}, handle, indent=2)
     print(f"sweep {args.arm} {args.cell}: {len(sweep_config['parameters'])} parameters, run_cap {args.run_cap}")
 
@@ -331,23 +339,71 @@ def cmd_import(args: argparse.Namespace) -> None:
     print(json.dumps({k: record.get(k) for k in ("trial_id", "failed", OBJECTIVE, TEST_MEAN, "error")}))
 
 
+def median_trial_seconds(rows: list[dict[str, Any]]) -> float | None:
+    """Median wall time of the recorded sweep trials (None before the first)."""
+    times = sorted(float(r["trial_seconds"]) for r in rows if r.get("source") == "sweep" and "trial_seconds" in r
+                   and not str(r.get("error", "")).startswith("invalid config"))
+    return times[len(times) // 2] if times else None
+
+
+def _live_claims(out: Path, now: float) -> list[Path]:
+    """Claims of trials that may still be running: a claim holds its task's deadline; past it, the task is gone."""
+    live = []
+    for claim in (out / CLAIMS_DIR).glob("*.json"):
+        try:
+            if float(json.loads(claim.read_text(encoding="utf-8"))["deadline"]) > now:
+                live.append(claim)
+        except (OSError, ValueError, KeyError):
+            continue
+    return live
+
+
+def claim_trial(out: Path, trial_cap: int, deadline: float, token: str) -> bool:
+    """Under a lock: recorded trials (sweep + imported) + live claims < trial_cap -> write a claim, True."""
+    (out / CLAIMS_DIR).mkdir(parents=True, exist_ok=True)
+    fd = os.open(out / CLAIMS_DIR / ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rows = [r for r in read_results(out) if r.get("source") in ("sweep", "import")]
+        if len(rows) + len(_live_claims(out, time.time())) >= trial_cap:
+            return False
+        (out / CLAIMS_DIR / f"{token}.json").write_text(json.dumps({"deadline": deadline}), encoding="utf-8")
+        return True
+    finally:
+        os.close(fd)
+
+
 def cmd_agent(args: argparse.Namespace) -> None:
     sweep = _load_sweep(args.out)
+    trial_cap = int(sweep.get("trial_cap", sweep["sweep_config"]["run_cap"]))
+    deadline = float(args.deadline) if args.deadline else float("inf")
     import wandb  # type: ignore[import-not-found]
 
     def objective() -> None:
-        rows = [r for r in read_results(args.out) if r.get("source") == "sweep"]
+        all_rows = read_results(args.out)
+        rows = [r for r in all_rows if r.get("source") == "sweep"]
         if sum(bool(r.get("failed")) for r in rows) >= BRAKE_FAILURES and not any(not r.get("failed") for r in rows):
             print(f"brake: {BRAKE_FAILURES}+ failed sweep trials and no success; agent stops", flush=True)
             os._exit(3)
+        expected = median_trial_seconds(all_rows) or float(args.est_trial_seconds)
+        if time.time() + TRIAL_TIME_FACTOR * expected > deadline - DEADLINE_MARGIN_S:
+            print(f"deadline: no time for another trial ({expected:.0f} s expected); agent exits", flush=True)
+            os._exit(0)
+        token = f"{os.environ.get('JOB_ID', 'local')}_{os.environ.get('SGE_TASK_ID', '0')}_{os.getpid()}_{time.time():.0f}"
+        if not claim_trial(args.out, trial_cap, deadline, token):
+            print(f"trial cap {trial_cap} reached (recorded + running); agent exits", flush=True)
+            os._exit(0)
         with wandb.init(project=sweep["wandb_project"], tags=["v4", sweep["arm"], "val-selected"]) as run:
             params = dict(run.config)
             trial_id = f"t_{run.id}"
-            record = run_trial(sweep["raw_base"], params, cell=sweep["cell"], trial_id=trial_id, out=args.out,
-                               parallel=not args.sequential)
-            record.update(source="sweep", wandb_run_id=run.id, job=os.environ.get("JOB_ID", ""),
-                          task=os.environ.get("SGE_TASK_ID", ""))
-            append_result(args.out / RESULTS_NAME, record)
+            try:
+                record = run_trial(sweep["raw_base"], params, cell=sweep["cell"], trial_id=trial_id, out=args.out,
+                                   parallel=not args.sequential)
+                record.update(source="sweep", wandb_run_id=run.id, job=os.environ.get("JOB_ID", ""),
+                              task=os.environ.get("SGE_TASK_ID", ""))
+                append_result(args.out / RESULTS_NAME, record)  # recorded before the claim is released
+            finally:
+                (args.out / CLAIMS_DIR / f"{token}.json").unlink(missing_ok=True)
             if record["failed"]:  # no objective value: the Bayesian search ignores the run
                 run.summary["failed"] = True
                 run.summary["error"] = str(record.get("error", ""))[:500]
@@ -409,6 +465,10 @@ def main(argv: list[str] | None = None) -> None:
             s.add_argument("--trial_id", required=True)
         if name == "agent":
             s.add_argument("--count", type=int, default=None)
+            s.add_argument("--deadline", type=float, default=None,
+                           help="epoch seconds when the task ends (h_rt): no trial starts that would end after it")
+            s.add_argument("--est_trial_seconds", type=float, default=3600.0,
+                           help="trial time used until the sweep has a recorded median")
         if name == "final":
             s.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3, 4])
     args = p.parse_args(argv)
