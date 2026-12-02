@@ -42,7 +42,10 @@
    - node counts per type and edge counts per relation within 5 % of CPU.
 2. **If pass:** one paired CPU-vs-GPU trial (same config and seed) as a sanity check. It fails only if the epoch is not faster or validation differs by more than about 2 points. Both values are recorded. Then the unfinished large H2GB NC baseline sweeps continue with the GPU sampler; completed trials are kept.
 3. **If fail:** unpause the six datasets on the CPU sampler.
-4. **NSD** on ogbn-mag, oag-cs, oag-eng, PDNS and H-Pokec NC is not run. All five are reported "N/A (compute)" (model session's draft AI3), PDNS included. PDNS's 1-trial number under AH2 is kept only if the author says so.
+4. **NSD** on ogbn-mag, oag-cs, oag-eng, PDNS and H-Pokec NC is **paused, not dropped** (author correction, 2026-12-03). PDNS is not given up either.
+   - If the probe passes, NSD is checked with the GPU sampler on a cheap dataset against its old CPU runs. For example, IEEE-CIS-G, which has 5 completed CPU trials: rerun one of their configs, and compare epoch time and validation.
+   - If NSD gets much faster, one NSD trial goes on one of the five large cells, to see whether a trial now fits 24 h. If it does, the five cells are reopened on the GPU sampler.
+   - "N/A (compute)" (draft AI3) is used only if NSD still does not fit after this check.
 - **Spec 1.36 (AI2 sampler, AI3 NSD):** drafted by the model session. It is written into the spec only after the author confirms in that session. Runs do not depend on it.
 
 ## Results
