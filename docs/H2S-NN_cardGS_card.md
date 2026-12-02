@@ -35,5 +35,15 @@
 2. If the GPU is clearly faster and the node/edge means match: one real trial of one cell in both modes, comparing epoch time and validation score.
 3. Author + model session: spec text, which cells, then release the paused datasets.
 
+## Decision rules (author delegated to ops + model session, 2026-12-03 night; model session reply)
+1. **Pass:**
+   - the inclusion-frequency test passes (every node within 0.04 over 4,000 draws);
+   - GPU s/batch ≤ 1/3 of CPU (6 workers) on ≥ 2 of 3 datasets;
+   - node counts per type and edge counts per relation within 5 % of CPU.
+2. **If pass:** one paired CPU-vs-GPU trial (same config and seed) as a sanity check. It fails only if the epoch is not faster or validation differs by more than about 2 points. Both values are recorded. Then the unfinished large H2GB NC baseline sweeps continue with the GPU sampler; completed trials are kept.
+3. **If fail:** unpause the six datasets on the CPU sampler.
+4. **NSD** on ogbn-mag, oag-cs, oag-eng, PDNS and H-Pokec NC is not run. All five are reported "N/A (compute)" (model session's draft AI3), PDNS included. PDNS's 1-trial number under AH2 is kept only if the author says so.
+- **Spec 1.36 (AI2 sampler, AI3 NSD):** drafted by the model session. It is written into the spec only after the author confirms in that session. Runs do not depend on it.
+
 ## Results
 (filled after 9659662)
