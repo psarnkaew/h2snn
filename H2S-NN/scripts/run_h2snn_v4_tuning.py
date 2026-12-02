@@ -45,6 +45,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.configs.config import TrainConfig, regularisation_pack_keys_set  # noqa: E402
 from scripts.run_h2snn_wandb_tuning import build_sweep_config as control_sweep_config  # noqa: E402
 from scripts.run_h2snn_wandb_tuning import load_raw_config  # noqa: E402
+from src.baselines.search_grids import HIDDEN  # noqa: E402
 
 OBJECTIVE = "val_mean3"
 TEST_MEAN = "test_mean3"
@@ -56,6 +57,8 @@ CELLS = ("acm", "dblp", "imdb", "imdb_ma")
 
 # Card V4 Stage 1b §2: fixed switches and extra search keys per arm.
 ARMS: dict[str, dict[str, Any]] = {
+    # the v3b control (no v4 switch) re-tuned on the same space (author, 2026-12-02)
+    "T-control": {"switches": {}, "extra": {}},
     "T-V1": {"switches": {"sheaf_stalk_dim": 4}, "extra": {}},
     "T-V2": {"switches": {}, "extra": {"geom_dropout": {"values": [0.0, 0.2, 0.5, 0.8]}}},
     "T-V3": {"switches": {"featureless_init": "type_only"},
@@ -98,6 +101,9 @@ def build_sweep_config(raw_base: dict[str, Any], arm: str, name: str, run_cap: i
         dataset_name=cfg.data.dataset_name, regularisation_pack=bool(regularisation_pack_keys_set(cfg)),
         training_mode=cfg.data.training_mode)
     parameters = dict(space["parameters"])
+    # Author 2026-12-02: d in the baselines' HIDDEN grid {16, 32, 64, 128, 256} on every cell (replaces the pack's
+    # {16..128} on NC and {16, 32, 64} on LP); every other key is the control's.
+    parameters["d"] = {"values": list(HIDDEN["values"])}
     if cfg.model.sheaf_stalk_dim is not None:  # V1 needs d % 4 == 0 (every value of the control spaces is)
         bad = [v for v in parameters["d"]["values"] if int(v) % cfg.model.sheaf_stalk_dim]
         if bad:
