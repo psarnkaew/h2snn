@@ -52,6 +52,11 @@ Read `docs/winplan/README_rules.md`, `docs/winplan/card_V4.md` and your Stage 1 
 
    Take the values from `docs/winplan_status_2026-11-30.md` §1/§9 and the paper's Table 2, and name the source of each number.
 
+## 2026-12-02 late: T-V2 and T-V3 dropped (author, to save points)
+- Their agent tasks were deleted before any sweep trial ran (extra chain 9656983/84/91–94, tasks 2–17). No trial ran.
+- Remaining arms: T-control, T-V4b, T-V1V4b and T-all. T-all still tests V2 and V3 together with V1 + V4b.
+- Do not run finals for T-V2 or T-V3, and leave them out of §4 and the gate. The report lists them as "dropped before tuning", with their Stage 1 numbers.
+
 ## 0. Binding rules
 1. **Validation objective only.** The sweep objective is the mean validation score of the trial's seeds. It is never test and never BOT's `test_macro_f1_mean3`. Test is logged per trial and reported, labelled "not used for selection".
 2. **One architecture per arm.** An arm's switches are the same on every cell. The hyperparameters are tuned per cell, as for the control. Model v4 will still be **one** arm, chosen by §4.
