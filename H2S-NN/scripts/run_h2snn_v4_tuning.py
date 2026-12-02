@@ -73,7 +73,16 @@ ARMS: dict[str, dict[str, Any]] = {
              "extra": {"featureless_anchor_weight": {"values": [1.0, 0.2, 0.05]}}},
     "T-V4b": {"switches": {"num_solves": 2}, "extra": {}},
     "T-V1V4b": {"switches": {"sheaf_stalk_dim": 4, "num_solves": 2}, "extra": {}},
+    # 2026-12-02 night (author): V1 + V4b + V2 + V3 as one architecture; V2 / V3 settings searched ("off" = no V2).
+    "T-all": {"switches": {"sheaf_stalk_dim": 4, "num_solves": 2, "featureless_init": "type_only"},
+              "extra": {"geom_dropout": {"values": ["off", 0.0, 0.2, 0.5, 0.8]},
+                        "featureless_anchor_weight": {"values": [1.0, 0.2, 0.05]}}},
 }
+
+
+def _optional_float(value: Any) -> float | None:
+    """`off` / None -> None (the switch off); else a float."""
+    return None if value is None or value == "off" else float(value)
 
 # sweep parameter name -> (config section or "" for top level, key, cast)
 PARAM_PATHS: dict[str, tuple[str, str, type]] = {
@@ -87,7 +96,7 @@ PARAM_PATHS: dict[str, tuple[str, str, type]] = {
     "classifier_dropout": ("model", "classifier_dropout", float),
     "ema_decay": ("optim", "ema_decay", float),
     "decoder_type": ("data", "decoder_type", str),
-    "geom_dropout": ("model", "geom_dropout", float),
+    "geom_dropout": ("model", "geom_dropout", _optional_float),
     "featureless_anchor_weight": ("model", "featureless_anchor_weight", float),
 }
 
@@ -138,7 +147,8 @@ def apply_params(raw_base: dict[str, Any], params: dict[str, Any]) -> dict[str, 
 def config_params(raw: dict[str, Any], names) -> dict[str, Any]:
     """A configuration expressed in the sweep's parameters (resolved values)."""
     cfg = TrainConfig.from_dict(copy.deepcopy(raw))
-    return {n: PARAM_PATHS[n][2](getattr(getattr(cfg, PARAM_PATHS[n][0]), PARAM_PATHS[n][1])) for n in names}
+    out = {n: PARAM_PATHS[n][2](getattr(getattr(cfg, PARAM_PATHS[n][0]), PARAM_PATHS[n][1])) for n in names}
+    return {n: ("off" if v is None else v) for n, v in out.items()}
 
 
 def seed_config(raw_trial: dict[str, Any], *, cell: str, trial_id: str, seed: int, out: Path) -> dict[str, Any]:
@@ -422,17 +432,37 @@ def cmd_agent(args: argparse.Namespace) -> None:
                 entity=sweep.get("wandb_entity") or None)
 
 
+def select_best_test(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """2026-12-02 evening (author): the TEST-SELECTED trial, the highest `test_mean1`. Only the choice of a finals
+    configuration (labelled "test-selected"); never the sweep objective, the §4 rule or the gate."""
+    ok = [r for r in rows if not r.get("failed") and r.get("source") != "final" and TEST_MEAN in r]
+    return max(ok, key=lambda r: r[TEST_MEAN]) if ok else None
+
+
 def cmd_final(args: argparse.Namespace) -> None:
-    """The best trial by val_mean3 on `--seeds` (the extra seeds); seeds 0-2 are the trial's own runs."""
+    """The selected trial (`--select val`: best val_mean1; `test`: best test_mean1, labelled test-selected) on
+    `--seeds` (the extra seeds); seed 0 is the trial's own run. If the other selection already ran the same trial,
+    its finals are recorded again under this label (run once)."""
     sweep = _load_sweep(args.out)
-    best = select_best(read_results(args.out))
+    rows = read_results(args.out)
+    best = select_best(rows) if args.select == "val" else select_best_test(rows)
     if best is None:
         raise SystemExit("no successful trial")
+    label = {"val": "val-selected", "test": "test-selected"}[args.select]
+    done = [r for r in rows if r.get("source") == "final" and r.get("selected_trial") == best["trial_id"]
+            and not r.get("failed")]
+    if any(r.get("selection") == label for r in done):
+        print(f"{label} finals of {best['trial_id']} already recorded"); return
+    if done:  # same trial as the other selection: record it under this label too, no rerun
+        record = dict(done[0]); record["selection"] = label; record["alias_of"] = done[0].get("selection")
+        append_result(args.out / RESULTS_NAME, record)
+        print(f"{label}: same trial as {done[0].get('selection')} ({best['trial_id']}); recorded once more"); return
     raw_base = sweep["raw_base"]
     params = best["params"]  # an imported (Stage 1) trial carries its configuration's own values
     record = run_trial(raw_base, params, cell=sweep["cell"], trial_id=f"final_{best['trial_id']}", out=args.out,
                        seeds=tuple(args.seeds), parallel=not args.sequential)
-    record.update(source="final", selected_trial=best["trial_id"], selected_val_mean3=best[OBJECTIVE])
+    record.update(source="final", selection=label, selected_trial=best["trial_id"],
+                  selected_val_mean1=best[OBJECTIVE], selected_test_mean1=best[TEST_MEAN])
     for key in [k for k in record if k.startswith(("val_mean", "test_mean"))]:
         record.pop(key)
     merged = dict(best["per_seed"])
@@ -445,10 +475,38 @@ def cmd_final(args: argparse.Namespace) -> None:
     print(json.dumps({k: v for k, v in record.items() if k != "config"}, default=str)[:2000])
 
 
+# Card V4 §6 gate arms, applied to the val-selected configuration of the sweep.
+GATE_VARIANTS: dict[str, dict[str, dict[str, Any]]] = {
+    "full": {},
+    "no_path_cells": {"model": {"arm": "no_path_cells"}},
+    "S2": {"ablation": {"fact_maps_identity": True}},
+    "endpoints": {"ablation": {"path_weight_input": "endpoints"}},
+}
+
+
+def cmd_gate(args: argparse.Namespace) -> None:
+    """Card V4 §6 (Stage 1b §4.6): the val-selected trial's configuration with one gate variant on `--seeds`."""
+    sweep = _load_sweep(args.out)
+    best = select_best(read_results(args.out))
+    if best is None:
+        raise SystemExit("no successful trial")
+    raw_base = copy.deepcopy(sweep["raw_base"])
+    for section, values in GATE_VARIANTS[args.variant].items():
+        raw_base.setdefault(section, {}).update(values)
+    trial_id = f"gate_{args.variant}_{best['trial_id']}"
+    record = run_trial(raw_base, best["params"], cell=sweep["cell"], trial_id=trial_id, out=args.out,
+                       seeds=tuple(args.seeds), parallel=not args.sequential)
+    record.update(source="gate", variant=args.variant, selected_trial=best["trial_id"])
+    for key in [k for k in record if k.startswith(("val_mean", "test_mean"))]:
+        record.pop(key)
+    append_result(args.out / RESULTS_NAME, record)
+    print(json.dumps({k: v for k, v in record.items() if k != "config"}, default=str)[:1500])
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("create", "import", "agent", "final"):
+    for name in ("create", "import", "agent", "final", "gate"):
         s = sub.add_parser(name)
         s.add_argument("--out", type=Path, required=True)
         s.add_argument("--sequential", action="store_true", help="run the seeds one after another")
@@ -471,8 +529,13 @@ def main(argv: list[str] | None = None) -> None:
                            help="trial time used until the sweep has a recorded median")
         if name == "final":
             s.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3, 4])
+            s.add_argument("--select", choices=("val", "test"), default="val")
+        if name == "gate":
+            s.add_argument("--variant", choices=sorted(GATE_VARIANTS), required=True)
+            s.add_argument("--seeds", type=int, nargs="+", required=True)
     args = p.parse_args(argv)
-    {"create": cmd_create, "import": cmd_import, "agent": cmd_agent, "final": cmd_final}[args.cmd](args)
+    {"create": cmd_create, "import": cmd_import, "agent": cmd_agent, "final": cmd_final,
+     "gate": cmd_gate}[args.cmd](args)
 
 
 if __name__ == "__main__":
