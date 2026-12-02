@@ -275,8 +275,12 @@ def hgt_loader(data: Any, sample_sizes: dict[str, list[int]], target_type: str, 
 
     if split not in ("train", "val", "test"):
         raise ValueError(f"unknown split {split!r}.")
+    from src.baselines import gpu_hgt_sampler
+
     ensure_pyg_submodules()
     num_workers = LOADER_WORKERS if num_workers is None else int(num_workers)
+    if gpu_hgt_sampler.enabled():  # card GS: sampling on the GPU in the main process (no worker processes)
+        num_workers = 0
     persistent = num_workers > 0 and split == "train"
     sample_sizes = equal_hop_fanout(sample_sizes)
     with pushd_sys_path("h2gb"):
@@ -294,6 +298,8 @@ def hgt_loader(data: Any, sample_sizes: dict[str, list[int]], target_type: str, 
         cfg.val.iter_per_epoch = int(steps)
         loader = get_HGTloader(_H2GBDatasetShim(data), batch_size, shuffle=shuffle, split=split)
         set_cfg(cfg)
+    if gpu_hgt_sampler.enabled():
+        gpu_hgt_sampler.install(loader.loader, data)
     if num_workers > 0 and not persistent:
         return _PassLoader(loader)
     if persistent:  # card 21 Amendment 3: no worker forks before the first training batch
