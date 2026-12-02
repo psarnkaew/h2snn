@@ -1,0 +1,411 @@
+"""Win-plan card V4 Stage 1b: W&B Bayesian tuning of the v4 arms with a VALIDATION objective.
+
+Ported from card BOT's tuner (`wp-bot` 937f742, `scripts/run_h2snn_test_tuning.py`) with these changes (card
+`docs/winplan/card_V4_stage1b.md`):
+- the sweep objective is `val_mean3`, the mean over seeds 0, 1, 2 of each run's validation selection score at its
+  selected checkpoint (NC `val_smoothed_score` (`val_macro_f1` without smoothing), LP `val_auroc`), maximised;
+  `test_mean3` (NC `test_macro_f1`, LP `test_random_auroc`) is logged beside it and is never used for selection;
+- the search space is the control's: `scripts/run_h2snn_wandb_tuning.build_sweep_config` with the control base config
+  (NC cells: the card-23 regularisation-pack space; LP: the spec 1.30 LP space), plus the arm's extra keys;
+- the arm's switches are fixed in the base config (`ARMS`); the space and the protocol (epochs, patience, checkpoint
+  rule, evaluation draws, LP head) are not otherwise changed;
+- the Stage 1 runs (control configuration with the arm's switches, seeds 0-2) can be imported as trials
+  (`import`), outside the W&B sweep, as BOT's `base` trial was;
+- `final` confirms the best trial by `val_mean3` on more seeds, reusing seeds 0-2 of that trial.
+
+One trial = one configuration trained on seeds 0, 1, 2 (3 `scripts/train_h2snn.py` processes in parallel on one GPU).
+A failed trial (stop condition, T_max, non-finite, OOM, invalid configuration) reports no objective and is recorded.
+Every trial appends one JSON line to `<out>/results_v4.jsonl`.
+
+Subcommands (all take --out, the sweep directory):
+  create  --config BASE.yaml --cell acm|dblp|imdb|imdb_ma --arm T-V1|T-V2|T-V3|T-V4b|T-V1V4b [--run_cap N]
+  import  --runs DIR_SEED0 DIR_SEED1 DIR_SEED2 --trial_id ID      a finished run triple (Stage 1) as a trial
+  agent   [--count N]                                            one W&B agent: trials until the sweep's run_cap
+  final   --seeds 3 4                                            best trial by val_mean3 on these extra seeds
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.configs.config import TrainConfig, regularisation_pack_keys_set  # noqa: E402
+from scripts.run_h2snn_wandb_tuning import build_sweep_config as control_sweep_config  # noqa: E402
+from scripts.run_h2snn_wandb_tuning import load_raw_config  # noqa: E402
+
+OBJECTIVE = "val_mean3"
+TEST_MEAN = "test_mean3"
+TRIAL_SEEDS: tuple[int, ...] = (0, 1, 2)
+RUN_CAP = 30
+RESULTS_NAME = "results_v4.jsonl"
+BRAKE_FAILURES = 6  # as BOT: agents stop when a sweep has this many failed trials and no successful one
+CELLS = ("acm", "dblp", "imdb", "imdb_ma")
+
+# Card V4 Stage 1b §2: fixed switches and extra search keys per arm.
+ARMS: dict[str, dict[str, Any]] = {
+    "T-V1": {"switches": {"sheaf_stalk_dim": 4}, "extra": {}},
+    "T-V2": {"switches": {}, "extra": {"geom_dropout": {"values": [0.0, 0.2, 0.5, 0.8]}}},
+    "T-V3": {"switches": {"featureless_init": "type_only"},
+             "extra": {"featureless_anchor_weight": {"values": [1.0, 0.2, 0.05]}}},
+    "T-V4b": {"switches": {"num_solves": 2}, "extra": {}},
+    "T-V1V4b": {"switches": {"sheaf_stalk_dim": 4, "num_solves": 2}, "extra": {}},
+}
+
+# sweep parameter name -> (config section or "" for top level, key, cast)
+PARAM_PATHS: dict[str, tuple[str, str, type]] = {
+    "d": ("model", "d", int),
+    "lr": ("optim", "lr", float),
+    "weight_decay": ("optim", "weight_decay", float),
+    "wisp_max_length": ("data", "wisp_max_length", int),
+    "wisp_walks_per_anchor": ("data", "wisp_walks_per_anchor", int),
+    "encoder_dropout": ("model", "encoder_dropout", float),
+    "input_dropout": ("model", "input_dropout", float),
+    "classifier_dropout": ("model", "classifier_dropout", float),
+    "ema_decay": ("optim", "ema_decay", float),
+    "decoder_type": ("data", "decoder_type", str),
+    "geom_dropout": ("model", "geom_dropout", float),
+    "featureless_anchor_weight": ("model", "featureless_anchor_weight", float),
+}
+
+
+def arm_base(raw_control: dict[str, Any], arm: str) -> dict[str, Any]:
+    """The control configuration with the arm's switches."""
+    raw = copy.deepcopy(raw_control)
+    raw.setdefault("model", {}).update(ARMS[arm]["switches"])
+    TrainConfig.from_dict(copy.deepcopy(raw))
+    return raw
+
+
+def build_sweep_config(raw_base: dict[str, Any], arm: str, name: str, run_cap: int = RUN_CAP) -> dict[str, Any]:
+    """The control's space (`run_h2snn_wandb_tuning.build_sweep_config` on the base config) plus the arm's keys."""
+    cfg = TrainConfig.from_dict(copy.deepcopy(raw_base))
+    space = control_sweep_config(
+        task_type=cfg.task_type, metric=cfg.checkpoint_metric, epochs=cfg.epochs,
+        decoder_type=cfg.data.decoder_type if cfg.task_type == "link_prediction" else None,
+        dataset_name=cfg.data.dataset_name, regularisation_pack=bool(regularisation_pack_keys_set(cfg)),
+        training_mode=cfg.data.training_mode)
+    parameters = dict(space["parameters"])
+    if cfg.model.sheaf_stalk_dim is not None:  # V1 needs d % 4 == 0 (every value of the control spaces is)
+        bad = [v for v in parameters["d"]["values"] if int(v) % cfg.model.sheaf_stalk_dim]
+        if bad:
+            raise ValueError(f"d values {bad} are not multiples of sheaf_stalk_dim")
+    parameters.update(copy.deepcopy(ARMS[arm]["extra"]))
+    unknown = sorted(set(parameters) - set(PARAM_PATHS))
+    if unknown:
+        raise ValueError(f"search keys without a config path: {unknown}")
+    return {"name": name, "method": "bayes", "metric": {"name": OBJECTIVE, "goal": "maximize"},
+            "run_cap": int(run_cap), "parameters": parameters}
+
+
+def apply_params(raw_base: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    unknown = sorted(set(params) - set(PARAM_PATHS))
+    if unknown:
+        raise ValueError(f"unknown parameter(s): {unknown}")
+    payload = copy.deepcopy(raw_base)
+    for name, value in params.items():
+        section, key, cast = PARAM_PATHS[name]
+        payload.setdefault(section, {})[key] = cast(value)
+    return payload
+
+
+def config_params(raw: dict[str, Any], names) -> dict[str, Any]:
+    """A configuration expressed in the sweep's parameters (resolved values)."""
+    cfg = TrainConfig.from_dict(copy.deepcopy(raw))
+    return {n: PARAM_PATHS[n][2](getattr(getattr(cfg, PARAM_PATHS[n][0]), PARAM_PATHS[n][1])) for n in names}
+
+
+def seed_config(raw_trial: dict[str, Any], *, cell: str, trial_id: str, seed: int, out: Path) -> dict[str, Any]:
+    raw = copy.deepcopy(raw_trial)
+    raw["seed"] = int(seed)
+    raw["use_wandb"] = False
+    raw["exp_name"] = f"{cell}__{trial_id}__seed{seed}"
+    raw["output_dir"] = str(out / "runs" / trial_id)
+    TrainConfig.from_dict(copy.deepcopy(raw))  # an invalid combination fails here, before any GPU work
+    return raw
+
+
+def read_run(exp_dir: Path) -> dict[str, float]:
+    """The run's record at its validation-selected checkpoint. `val` is the selection score: NC
+    `val_smoothed_score` (the C6 score; `val_macro_f1` without smoothing), LP `val_auroc`. `test` is reported
+    only: NC `test_macro_f1`, LP `test_random_auroc`."""
+    with (exp_dir / "best_test_metrics.json").open("r", encoding="utf-8") as handle:
+        m = json.load(handle)
+    if "val_auroc" in m and "val_macro_f1" not in m:  # link prediction
+        val, test = float(m["val_auroc"]), float(m["test_random_auroc"])
+    else:
+        val = float(m.get("val_smoothed_score", m["val_macro_f1"]))
+        test = float(m["test_macro_f1"])
+    return {"best_epoch": int(m.get("best_epoch", m.get("epoch", -1))), "val": val, "test": test}
+
+
+def trial_means(per_seed: dict[str, dict[str, float]], n: int | None = None) -> dict[str, float]:
+    runs = list(per_seed.values())
+    k = n or len(runs)
+    return {f"val_mean{k}": sum(r["val"] for r in runs) / len(runs),
+            f"test_mean{k}": sum(r["test"] for r in runs) / len(runs)}
+
+
+def _threads(parallel_runs: int) -> int:
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cores = os.cpu_count() or 4
+    return max(1, cores // max(1, parallel_runs))
+
+
+def _launch(cfg_path: Path, log_path: Path, threads: int) -> subprocess.Popen:
+    env = dict(os.environ, OMP_NUM_THREADS=str(threads), MKL_NUM_THREADS=str(threads), WANDB_MODE="disabled")
+    log = log_path.open("w", encoding="utf-8")
+    return subprocess.Popen([sys.executable, str(PROJECT_ROOT / "scripts" / "train_h2snn.py"), "--config", str(cfg_path)],
+                            cwd=str(PROJECT_ROOT), stdout=log, stderr=subprocess.STDOUT, env=env)
+
+
+def run_trial(raw_base: dict[str, Any], params: dict[str, Any], *, cell: str, trial_id: str, out: Path,
+              seeds: tuple[int, ...] = TRIAL_SEEDS, parallel: bool = True, launch=_launch,
+              keep_checkpoints: bool = False) -> dict[str, Any]:
+    """Train one configuration on `seeds`; returns the trial record (also on failure, with `failed` set)."""
+    started = time.time()
+    record: dict[str, Any] = {"cell": cell, "trial_id": trial_id, "params": dict(params), "seeds": list(seeds),
+                              "failed": False}
+    try:
+        raw_trial = apply_params(raw_base, params)
+        configs = {s: seed_config(raw_trial, cell=cell, trial_id=trial_id, seed=s, out=out) for s in seeds}
+    except Exception as exc:  # invalid combination: recorded, no GPU work
+        record.update(failed=True, error=f"invalid config: {type(exc).__name__}: {exc}"[:1000],
+                      trial_seconds=time.time() - started)
+        return record
+    record["config"] = raw_trial
+    threads = _threads(len(seeds) if parallel else 1)
+    runs: dict[int, tuple[subprocess.Popen, Path, float]] = {}
+    seconds: dict[str, float] = {}
+    errors: list[str] = []
+
+    def _start(s: int) -> None:
+        exp_dir = Path(configs[s]["output_dir"]) / configs[s]["exp_name"]
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = exp_dir / "v4_input_config.yaml"
+        with cfg_path.open("w", encoding="utf-8") as handle:
+            yaml.safe_dump(configs[s], handle, sort_keys=False)
+        runs[s] = (launch(cfg_path, exp_dir / "stdout.log", threads), exp_dir, time.time())
+
+    def _finish(s: int) -> None:
+        proc, exp_dir, t0 = runs[s]
+        code = proc.wait()
+        seconds[f"seed{s}"] = time.time() - t0
+        if code != 0:
+            tail = ""
+            try:
+                tail = (exp_dir / "stdout.log").read_text(encoding="utf-8", errors="replace")[-600:]
+            except OSError:
+                pass
+            errors.append(f"seed{s} exit {code}: {tail}")
+
+    if parallel:
+        for s in seeds:
+            _start(s)
+        for s in seeds:
+            _finish(s)
+    else:
+        for s in seeds:
+            _start(s)
+            _finish(s)
+    record["run_seconds"] = seconds
+    record["trial_seconds"] = time.time() - started
+    per_seed: dict[str, dict[str, float]] = {}
+    for s in seeds:
+        try:
+            per_seed[f"seed{s}"] = read_run(runs[s][1])
+        except (OSError, KeyError, ValueError) as exc:
+            errors.append(f"seed{s} no record: {type(exc).__name__}: {exc}")
+        if not keep_checkpoints:
+            for ckpt in runs[s][1].rglob("*.pt"):  # disk: 30 trials x 3 runs per sweep
+                ckpt.unlink(missing_ok=True)
+    record["per_seed"] = per_seed
+    if errors or len(per_seed) != len(seeds):
+        record.update(failed=True, error=" | ".join(errors)[:2000])
+        return record
+    record.update(trial_means(per_seed))
+    return record
+
+
+def append_result(path: Path, record: dict[str, Any]) -> None:
+    line = (json.dumps(record, sort_keys=True, default=str) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            pass
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def read_results(out: Path) -> list[dict[str, Any]]:
+    path = out / RESULTS_NAME
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return rows
+
+
+def select_best(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The trial with the highest `val_mean3` (sweep and imported trials; never a confirmation record)."""
+    ok = [r for r in rows if not r.get("failed") and r.get("source") != "final" and OBJECTIVE in r]
+    return max(ok, key=lambda r: r[OBJECTIVE]) if ok else None
+
+
+def _load_sweep(out: Path) -> dict[str, Any]:
+    with (out / "sweep.json").open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    out: Path = args.out
+    if (out / "sweep.json").exists():
+        raise SystemExit(f"{out / 'sweep.json'} exists; refusing to create a second sweep")
+    raw_base = arm_base(load_raw_config(args.config), args.arm)
+    sweep_config = build_sweep_config(raw_base, args.arm, f"v4_{args.arm}_{args.cell}_val", args.run_cap)
+    import wandb  # type: ignore[import-not-found]
+
+    sweep_id = wandb.sweep(sweep_config, project=args.wandb_project, entity=args.wandb_entity or None)
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "sweep.json").open("w", encoding="utf-8") as handle:
+        json.dump({"cell": args.cell, "arm": args.arm, "sweep_id": sweep_id, "wandb_project": args.wandb_project,
+                   "wandb_entity": args.wandb_entity, "base_config": Path(args.config).name, "raw_base": raw_base,
+                   "sweep_config": sweep_config, "selection": "val_mean3 (validation only)",
+                   "created": time.strftime("%Y-%m-%dT%H:%M:%S")}, handle, indent=2)
+    print(f"sweep {args.arm} {args.cell}: {len(sweep_config['parameters'])} parameters, run_cap {args.run_cap}")
+
+
+def cmd_import(args: argparse.Namespace) -> None:
+    """A finished run triple (seeds 0, 1, 2 of one configuration) as a trial outside the sweep."""
+    sweep = _load_sweep(args.out)
+    if any(r.get("trial_id") == args.trial_id for r in read_results(args.out)):
+        print(f"{args.trial_id} already recorded"); return
+    names = list(sweep["sweep_config"]["parameters"])
+    record: dict[str, Any] = {"cell": sweep["cell"], "trial_id": args.trial_id, "seeds": list(TRIAL_SEEDS),
+                              "failed": False, "source": "import", "run_dirs": [Path(p).name for p in args.runs]}
+    with (Path(args.runs[0]) / "config.yaml").open("r", encoding="utf-8") as handle:
+        raw = yaml.safe_load(handle)
+    record["params"] = config_params(raw, names)
+    per_seed, errors = {}, []
+    for s, d in zip(TRIAL_SEEDS, args.runs):
+        try:
+            per_seed[f"seed{s}"] = read_run(Path(d))
+        except (OSError, KeyError, ValueError) as exc:
+            errors.append(f"seed{s} no record: {type(exc).__name__}: {exc}")
+    record["per_seed"] = per_seed
+    if errors:
+        record.update(failed=True, error=" | ".join(errors)[:2000])
+    else:
+        record.update(trial_means(per_seed))
+    append_result(args.out / RESULTS_NAME, record)
+    print(json.dumps({k: record.get(k) for k in ("trial_id", "failed", OBJECTIVE, TEST_MEAN, "error")}))
+
+
+def cmd_agent(args: argparse.Namespace) -> None:
+    sweep = _load_sweep(args.out)
+    import wandb  # type: ignore[import-not-found]
+
+    def objective() -> None:
+        rows = [r for r in read_results(args.out) if r.get("source") == "sweep"]
+        if sum(bool(r.get("failed")) for r in rows) >= BRAKE_FAILURES and not any(not r.get("failed") for r in rows):
+            print(f"brake: {BRAKE_FAILURES}+ failed sweep trials and no success; agent stops", flush=True)
+            os._exit(3)
+        with wandb.init(project=sweep["wandb_project"], tags=["v4", sweep["arm"], "val-selected"]) as run:
+            params = dict(run.config)
+            trial_id = f"t_{run.id}"
+            record = run_trial(sweep["raw_base"], params, cell=sweep["cell"], trial_id=trial_id, out=args.out,
+                               parallel=not args.sequential)
+            record.update(source="sweep", wandb_run_id=run.id, job=os.environ.get("JOB_ID", ""),
+                          task=os.environ.get("SGE_TASK_ID", ""))
+            append_result(args.out / RESULTS_NAME, record)
+            if record["failed"]:  # no objective value: the Bayesian search ignores the run
+                run.summary["failed"] = True
+                run.summary["error"] = str(record.get("error", ""))[:500]
+                print(f"trial {trial_id} failed: {str(record.get('error'))[:300]}", flush=True)
+                return
+            log = {OBJECTIVE: record[OBJECTIVE], TEST_MEAN: record[TEST_MEAN],
+                   "trial_seconds": record["trial_seconds"]}
+            for key, r in record["per_seed"].items():
+                log[f"{key}/val"] = r["val"]
+                log[f"{key}/test"] = r["test"]
+                log[f"{key}/best_epoch"] = r["best_epoch"]
+            wandb.log(log)
+            print(f"trial {trial_id}: val mean3 {record[OBJECTIVE]:.4f} ({record['trial_seconds']:.0f} s)", flush=True)
+
+    wandb.agent(sweep["sweep_id"], function=objective, count=args.count, project=sweep["wandb_project"],
+                entity=sweep.get("wandb_entity") or None)
+
+
+def cmd_final(args: argparse.Namespace) -> None:
+    """The best trial by val_mean3 on `--seeds` (the extra seeds); seeds 0-2 are the trial's own runs."""
+    sweep = _load_sweep(args.out)
+    best = select_best(read_results(args.out))
+    if best is None:
+        raise SystemExit("no successful trial")
+    raw_base = sweep["raw_base"]
+    params = best["params"]  # an imported (Stage 1) trial carries its configuration's own values
+    record = run_trial(raw_base, params, cell=sweep["cell"], trial_id=f"final_{best['trial_id']}", out=args.out,
+                       seeds=tuple(args.seeds), parallel=not args.sequential)
+    record.update(source="final", selected_trial=best["trial_id"], selected_val_mean3=best[OBJECTIVE])
+    for key in [k for k in record if k.startswith(("val_mean", "test_mean"))]:
+        record.pop(key)
+    merged = dict(best["per_seed"])
+    merged.update(record.get("per_seed", {}))
+    record["per_seed_all"] = merged
+    n = len(merged)
+    if not record["failed"]:
+        record.update(trial_means(merged, n))
+    append_result(args.out / RESULTS_NAME, record)
+    print(json.dumps({k: v for k, v in record.items() if k != "config"}, default=str)[:2000])
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("create", "import", "agent", "final"):
+        s = sub.add_parser(name)
+        s.add_argument("--out", type=Path, required=True)
+        s.add_argument("--sequential", action="store_true", help="run the seeds one after another")
+        if name == "create":
+            s.add_argument("--config", type=Path, required=True)
+            s.add_argument("--cell", choices=CELLS, required=True)
+            s.add_argument("--arm", choices=sorted(ARMS), required=True)
+            s.add_argument("--run_cap", type=int, default=RUN_CAP)
+            s.add_argument("--wandb_project", default="h2snn_v4")
+            s.add_argument("--wandb_entity", default="")
+        if name == "import":
+            s.add_argument("--runs", nargs=3, required=True, help="run directories of seeds 0, 1, 2")
+            s.add_argument("--trial_id", required=True)
+        if name == "agent":
+            s.add_argument("--count", type=int, default=None)
+        if name == "final":
+            s.add_argument("--seeds", type=int, nargs="+", default=[3, 4])
+    args = p.parse_args(argv)
+    {"create": cmd_create, "import": cmd_import, "agent": cmd_agent, "final": cmd_final}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
