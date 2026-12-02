@@ -443,3 +443,7 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - `t4_auto.py`: `H2SNN_HOLD = True` (backup `.bak_hold1201b`).
   - The baseline jobs got `qalter -p -100`, so new jobs submitted at the default priority start before them. There is no hard GPU cap.
 - **2026-12-02: t4_auto now runs from cron.** The looping driver had died again; its last pass was 2026-12-01 22:42. The author installed `*/30 * * * * t4_auto_once.sh` (one pass per run, flock, reserve 300; log `$OPS/t4_auto_driver.log`). Before that, a manual pass at 13:42 submitted 9652239 (PDNS CSNN NC finals) and 9652240 (LastFM CSNN LP finals). A test run at 13:50 returned IDLE.
+- **2026-12-02 23:45**
+  - **P cells keep the paper value** (author: "a cell marked P uses the paper's value; no tuning"). The new `$OPS/post_winplan.py` runs after the win-plan `dash_winplan.py` and restores the 9 card PUB rows to their Published-number value; the re-run value stays in the note for information. Dashboard v53.
+  - **Points:** balance 152, deposit 1,526. The deposit holds the win-plan V4 job chain (9651430 with 29 tasks running; 9656983–9656994 at 17 × 12 h each, mostly hold-queued). With the 300 reserve, t4_auto now WAITs: the 7 H-Pokec legs need 26.9 points and the budget is −147.9.
+  - **Workers on gpu_1:** a gpu_1 task gets 8 slots, so the activate hook gives about 6 loader workers (nproc − 2), the same as the old default.
