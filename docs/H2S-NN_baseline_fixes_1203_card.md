@@ -41,3 +41,12 @@
 - **H2G-former ogbn-mag:** seeds 0, 2, 3 rerunning (9662389, 24 h).
 - **IEEE-CIS-G re-tune (9667951):** queued; the group's slots are full (V4 15 tasks, ours 17).
 - **Dashboard login-node note:** `dash_status.py` segfaults on the login node when OpenBLAS starts 64 threads (RLIMIT_NPROC 150); run it with `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`. A failed run leaves the old `rs_t4.json`; check its timestamp before uploading.
+
+## Merge (2026-12-03 night)
+- Review accepted by the model session: `src/` of `1feb708` equals `085a369`; against `fe25277` only `src/baselines` changes (`_nsd_fast_index`, `hetero2net`, `nsd`, `minibatch`, `runtime/vendor_paths`).
+- Conditions met:
+  - (a) AI4 coverage probe, lab job 19882: ChebNetII 1408, NSD 3328, CSNN 4096, SeHGNN 3584, HINormer 5120, PSHGCN 1408, Hetero²Net 121, H2SGNN 1408, HetSheaf 1408 training loss calls, **all weighted (1, 5), none unweighted**. Hetero²Net's one-epoch probe then stopped with a BatchNorm batch-of-1 error at the smallest grid point (not the rule; to watch in its first IEEE trial).
+  - (b) lab job 19884, 4 tests OK: the vectorised map index equals the real vendor function (duplicates included); `node_classification_criterion(False) is F.cross_entropy`.
+- **v3b fast-forwarded `fe25277` → `1feb7087b0f77cc65012dde5d36edc5756125da5`** (author "ok" in the ops session; spec 1.36 AI4/AI5/AI6 written by the model session, 1cbd682). The freeze item is the model session's.
+- NSD on the 5 large NC cells reopened: list `cells_tuning_nsd_large_1203.txt` (out dir `a20d790`, code `1feb708`), fresh sweeps, 40 trials, AH2 cut-off unchanged.
+- IEEE-CIS-G re-tune (9667951) hold released; it runs on checkout `085a369` (same `src/`).
