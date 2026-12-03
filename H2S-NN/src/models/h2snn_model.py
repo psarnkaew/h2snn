@@ -52,6 +52,7 @@ from src.models.sheaf_energy import (
     SheafEnergyOperator,
     build_cell_group,
 )
+from src.data.featureless_features import structural_dim, structural_features
 from src.models.node_encoder import TypeSpecificNodeEncoder
 from src.models.orthogonal import Orthogonal
 from src.models.sheaf_maps import (BlockFactors, BlockSONodeToEdgeSheaf, TD1Factors, TD1NodeToEdgeSheaf,
@@ -436,7 +437,12 @@ class H2SNN(nn.Module):
 
         self.node_encoder: TypeSpecificNodeEncoder | None = None
         self.identity_embedding: nn.Embedding | None = None
-        if dims.in_channels == 0:
+        # Card V4-S: featureless types read fixed D3 structural features (also on all-featureless graphs).
+        self.structural = model_config.featureless_init == "structural_d3"
+        self.num_relations = dims.num_relations
+        self.num_node_types = dims.num_node_types
+        self._structural_cache: tuple[tuple, torch.Tensor] | None = None
+        if dims.in_channels == 0 and not self.structural:
             if dims.num_nodes is None:
                 raise ValueError("ModelDims.num_nodes is required when in_channels == 0.")
             self.identity_embedding = nn.Embedding(dims.num_nodes, d)
@@ -451,6 +457,8 @@ class H2SNN(nn.Module):
                 type_offsets=dims.type_offsets,
                 input_dropout=model_config.input_dropout,
                 featureless_init=model_config.featureless_init,
+                structural_dim=(structural_dim(dims.num_relations, dims.num_node_types)
+                                if self.structural else 0),
             )
         # V3: fixed anchor weight per node type, lambda_t = w_t / max_s w_s over the types present (applied
         # per forward from node_type); None = the unweighted anchor (no featureless type, or weight 1).
@@ -749,15 +757,38 @@ class H2SNN(nn.Module):
         tensor). Card V4, V2: from the encoder's `h_clean` (before its dropout), in this RNG order,
         `h_anchor = dropout(h_clean, encoder_dropout)`, then `h_geom = dropout(h_clean, geom_dropout)`
         (skipped at 0); in evaluation both equal `h_clean`."""
+        structural = self._structural_inputs()
         if self.geom_dropout is None:
-            h0 = self.encode_nodes(x, node_type, global_node_id)
+            if structural is None:
+                h0 = self.encode_nodes(x, node_type, global_node_id)
+            else:
+                h0 = self.node_encoder(x, node_type, global_node_id,  # type: ignore[misc]
+                                       structural=structural)
             return h0, h0
         h_clean = self.node_encoder(x, node_type, global_node_id,  # type: ignore[misc]
-                                    return_clean=True)
+                                    return_clean=True, structural=structural)
         h_anchor = nn.functional.dropout(h_clean, self.encoder_dropout, training=self.training)
         if self.geom_dropout == 0:
             return h_anchor, h_clean
         return h_anchor, nn.functional.dropout(h_clean, self.geom_dropout, training=self.training)
+
+    def set_structural_graph(self, edge_index: torch.Tensor, edge_type: torch.Tensor,
+                             node_type: torch.Tensor) -> None:
+        """Card V4-S: the D3 features of the graph the model propagates on (NC: the fact graph; LP: the training
+        message graph, so no held-out edge enters), computed once per edge set and kept on its device."""
+        key = (edge_index.data_ptr(), tuple(edge_index.shape), edge_type.data_ptr(), int(node_type.numel()))
+        if self._structural_cache is not None and self._structural_cache[0] == key:
+            return
+        feats = structural_features(edge_index.detach().cpu(), edge_type.detach().cpu(), self.num_relations,
+                                    node_type.detach().cpu(), self.num_node_types)
+        self._structural_cache = (key, torch.from_numpy(feats).to(edge_index.device))
+
+    def _structural_inputs(self) -> torch.Tensor | None:
+        if not self.structural:
+            return None
+        if self._structural_cache is None:
+            raise ValueError("featureless_init structural_d3: call set_structural_graph first.")
+        return self._structural_cache[1]
 
     def anchor_weights(self, node_type: torch.Tensor) -> torch.Tensor | None:
         """Card V4, V3: `[N]` fixed anchor weights `lambda_v = w_t(v) / max_s w_s` (max over the node types
@@ -861,6 +892,8 @@ class H2SNN(nn.Module):
             raise ValueError(f"model.{', model.'.join(self.v4_keys)} (card V4) refuse mini-batch scopes.")
         if self.record_solve_state and self.num_solves == 2:
             raise ValueError("model.num_solves: 2 (V4b) refuses record_solve_state.")
+        if self.structural:
+            self.set_structural_graph(edge_index, edge_type, node_type)
         h_anchor, h_geom = self.encode_inputs(x, node_type, global_node_id)
         anchor_weight = self.anchor_weights(node_type)
         first = self._encode_anchored(h_anchor, edge_index, edge_type, face_groups, num_nodes, epoch,

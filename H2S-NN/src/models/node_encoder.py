@@ -40,10 +40,14 @@ class TypeSpecificNodeEncoder(nn.Module):
         type_offsets: tuple[int, ...] | None = None,
         input_dropout: float = 0.0,
         featureless_init: str = "embedding",
+        structural_dim: int = 0,
     ) -> None:
         super().__init__()
-        if featureless_init not in ("embedding", "type_only"):
-            raise ValueError(f"featureless_init must be 'embedding' or 'type_only', got {featureless_init!r}.")
+        if featureless_init not in ("embedding", "type_only", "structural_d3"):
+            raise ValueError(f"featureless_init must be 'embedding', 'type_only' or 'structural_d3', got "
+                             f"{featureless_init!r}.")
+        if featureless_init == "structural_d3" and structural_dim < 1:
+            raise ValueError("featureless_init structural_d3 needs structural_dim >= 1.")
         self.featureless_init = featureless_init
         if not 0.0 <= float(input_dropout) < 1.0:
             raise ValueError(f"input_dropout must be in [0, 1), got {input_dropout}.")
@@ -87,6 +91,9 @@ class TypeSpecificNodeEncoder(nn.Module):
             elif featureless_init == "type_only":  # card V4, V3: no per-node parameter
                 self.encoders.append(nn.Identity())
                 self.identity_embeddings.append(nn.Identity())
+            elif featureless_init == "structural_d3":  # card V4-S: D3 features through Linear + LayerNorm
+                self.encoders.append(nn.Sequential(nn.Linear(structural_dim, hidden_dim), nn.LayerNorm(hidden_dim)))
+                self.identity_embeddings.append(nn.Identity())
             else:
                 num_nodes = int((type_num_nodes or ())[node_type_id])
                 self.encoders.append(nn.Identity())
@@ -106,7 +113,7 @@ class TypeSpecificNodeEncoder(nn.Module):
 
     def forward(self, x: torch.Tensor, node_type: torch.Tensor,
                 global_node_id: torch.Tensor | None = None,
-                return_clean: bool = False) -> torch.Tensor:
+                return_clean: bool = False, structural: torch.Tensor | None = None) -> torch.Tensor:
         """`global_node_id` (Part MB, MB1): each row's node id in the whole graph, for a batch of
         scopes; featureless types then read the embedding row of that id. None: rows are the
         node ids (full batch)."""
@@ -124,6 +131,13 @@ class TypeSpecificNodeEncoder(nn.Module):
                 # type's real attributes are always the prefix columns [0, d_t).
                 features = x[mask][:, :type_dim]
                 if self.input_dropout > 0.0:  # card 23 C1; skipped at 0 (no RNG drawn)
+                    features = F.dropout(features, self.input_dropout, training=self.training)
+                encoded = self.encoders[node_type_id](features)
+            elif self.featureless_init == "structural_d3":  # card V4-S: the type's D3 rows, as raw features
+                if structural is None:
+                    raise ValueError("featureless_init structural_d3 needs the structural features.")
+                features = structural[mask]
+                if self.input_dropout > 0.0:
                     features = F.dropout(features, self.input_dropout, training=self.training)
                 encoded = self.encoders[node_type_id](features)
             elif self.featureless_init == "type_only":  # card V4, V3: GELU(q_t) on every node of the type

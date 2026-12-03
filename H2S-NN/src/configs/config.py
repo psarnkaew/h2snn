@@ -184,7 +184,7 @@ V4_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
 )
 #: V1: the only stalk-block size of Stage 1 (blocks in SO(4)).
 V4_STALK_DIMS: tuple[int, ...] = (4,)
-V4_FEATURELESS_INITS: tuple[str, ...] = ("embedding", "type_only")
+V4_FEATURELESS_INITS: tuple[str, ...] = ("embedding", "type_only", "structural_d3")
 #: V4b: the arms both layers take (with `ablation.fact_maps_identity` and `path_weight_input: endpoints`).
 V4B_ARMS: tuple[str, ...] = ("full", "no_path_cells")
 V4B_PATH_WEIGHT_INPUTS: tuple[str, ...] = ("full", "endpoints")
