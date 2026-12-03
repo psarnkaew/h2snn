@@ -15,6 +15,7 @@ vendors with same-named modules cannot leak into each other.
 from __future__ import annotations
 
 import contextlib
+import functools
 import sys
 from pathlib import Path
 from typing import Iterator
@@ -98,6 +99,17 @@ def _module_root(module: object) -> Path | None:
     filename = getattr(module, "__file__", None)
     if not filename:
         return None
+    return _file_root(str(filename))
+
+
+@functools.lru_cache(maxsize=None)
+def _file_root(filename: str) -> Path | None:
+    """`_module_root` of a module file, cached per file name (baseline-fixes 2026-12-03).
+
+    `pushd_sys_path` asks this for every loaded module (thousands) on entry and exit, and an adapter may enter it
+    once per batch (NSD's rebind). `Path.resolve()` stats each path component; on TSUBAME's Lustre that cost about
+    20 s per entry and exit pair, against 0.01-0.06 s of NSD forward and backward. A loaded module's file and the
+    vendor roots do not change within a process, so the cached answer is the same answer."""
     try:
         resolved = Path(filename).resolve()
     except (OSError, ValueError):
@@ -113,6 +125,15 @@ def _module_root(module: object) -> Path | None:
             continue
         return root
     return None
+
+
+@functools.lru_cache(maxsize=None)
+def _top_level_names(root: Path) -> frozenset[str]:
+    """Top-level modules and packages of a vendor root (cached per root; the clones do not change in a process)."""
+    if not root.is_dir():
+        return frozenset()
+    return frozenset(entry.stem if entry.suffix == ".py" else entry.name for entry in root.iterdir()
+                     if entry.suffix == ".py" or (entry / "__init__.py").exists())
 
 
 @contextlib.contextmanager
@@ -158,9 +179,7 @@ def pushd_sys_path(*names: str) -> Iterator[None]:
     # package) can shadow a vendor module of the same name: HGB's HAN does
     # `from scripts.data_loader import data_loader` (Part P P3). Displace any such module (and
     # its submodules) whose name is a top-level module or package of a pushed root.
-    vendor_tops = {entry.stem if entry.suffix == ".py" else entry.name
-                   for root in roots if root.is_dir() for entry in root.iterdir()
-                   if entry.suffix == ".py" or (entry / "__init__.py").exists()}
+    vendor_tops = set().union(*(_top_level_names(root) for root in roots))
     for module_name, module in list(sys.modules.items()):
         top = module_name.split(".", 1)[0]
         if top in vendor_tops and _module_root(module) not in roots and module_name not in displaced:
