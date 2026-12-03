@@ -77,4 +77,67 @@ Fails / missing seeds: 0 in every row.
 - lowtau is not a pure fixed-τ test, because g's bias is frozen too.
 - Diagnostics were run only at T-control's config, not re-tuned per variant. No other arm was checked.
 
-branch=wp-v4 sha=e5c810a28cfda97217f144f3889dd8caa3f323a4 card=docs/winplan/card_V4_diag.md base=88c0e9beea8b65884cc56696e2a89d877ecd95e7
+## Addendum (2026-12-03 evening JST): independent reproduction, the undefined "ties", caveats
+
+### Reproduction
+- **Check:** all 80 run directories of job 9666199 have `best_test_metrics.json`, and no `run.log` contains a Traceback. All 20 tasks ended with exit status 0. Nothing is missing.
+- **Second script:** `V4/diag/analyze_AC.py` (analysis dir, not in git; also on TSUBAME). It is written independently of `scripts/analyze_v4_diag.py` and was run from `$WP/V4`. Its output is `V4/diag/diag_AC.md`.
+- **Pairing:** each diag run is paired by seed with T-control's val-selected 5-seed finals (`tune4/T-control/<cell>/results_v4.jsonl`, `per_seed_all`). The last column counts the seeds where the variant's val beats the control's.
+- **Result:** every Δ val and Δ test agrees with the table above to 0.01.
+
+| cell | variant | n | ctrl val | var val | Δval | ctrl test | var test | Δtest | seeds val>ctrl |
+|---|---|---|---|---|---|---|---|---|---|
+| acm | no_path_cells | 5 | 95.34 | 93.85 | -1.49 | 93.10 | 92.80 | -0.30 | 0/5 |
+| acm | S2 | 5 | 95.34 | 94.78 | -0.56 | 93.10 | 93.88 | +0.78 | 0/5 |
+| acm | h0only | 5 | 95.34 | 91.69 | -3.65 | 93.10 | 87.94 | -5.16 | 0/5 |
+| acm | lowtau | 5 | 95.34 | 93.58 | -1.76 | 93.10 | 90.12 | -2.98 | 1/5 |
+| dblp | no_path_cells | 5 | 95.06 | 90.27 | -4.79 | 94.37 | 89.32 | -5.05 | 1/5 |
+| dblp | S2 | 5 | 95.06 | 95.40 | +0.34 | 94.37 | 94.40 | +0.03 | 3/5 |
+| dblp | h0only | 5 | 95.06 | 79.17 | -15.89 | 94.37 | 78.72 | -15.65 | 0/5 |
+| dblp | lowtau | 5 | 95.06 | 85.99 | -9.07 | 94.37 | 85.71 | -8.66 | 0/5 |
+| imdb | no_path_cells | 5 | 65.96 | 65.06 | -0.90 | 64.51 | 63.24 | -1.28 | 1/5 |
+| imdb | S2 | 5 | 65.96 | 65.96 | +0.00 | 64.51 | 64.64 | +0.13 | 4/5 |
+| imdb | h0only | 5 | 65.96 | 54.21 | -11.75 | 64.51 | 55.54 | -8.97 | 0/5 |
+| imdb | lowtau | 5 | 65.96 | 64.76 | -1.21 | 64.51 | 62.67 | -1.84 | 1/5 |
+| imdb_ma | no_path_cells | 5 | 71.71 | 70.75 | -0.96 | 70.54 | 69.63 | -0.90 | 0/5 |
+| imdb_ma | S2 | 5 | 71.71 | 68.86 | -2.85 | 70.54 | 67.96 | -2.58 | 1/5 |
+| imdb_ma | h0only | 5 | 71.71 | 52.20 | -19.51 | 70.54 | 50.81 | -19.73 | 0/5 |
+| imdb_ma | lowtau | 5 | 71.71 | 58.70 | -13.01 | 70.54 | 57.74 | -12.79 | 0/5 |
+
+IMDB S2's Δ val is 0.0000 to four decimals.
+
+### Item 5 applied literally, and where it is not numerically defined
+- **Smoothing rule.** The card's text: "(i) or (ii) ≥ T-control on IMDB or LP by more than 1 point (5-seed val)". This is numerically defined.
+  - h0only: −11.75 (IMDB), −19.51 (LP).
+  - lowtau: −1.21 (IMDB), −13.01 (LP).
+  - No cell is above +1.0, so the rule **does not fire**. Nothing here supports building the L13 band-pass solve.
+- **Core-mechanism rule.** The card's text: "`no_path_cells` or S2 ties or beats T-control on 3 or more cells".
+  - "Beats" is defined: Δ val > 0.
+  - **"Ties" is not defined in the card.** It gives no tolerance, and it does not say whether a per-seed test or the paired mean is meant.
+  - The section above chose the tolerance Δ val ≥ −1.0. That tolerance is borrowed from §4 eligibility; the card does not give it.
+  - The outcome depends on that choice, as the table below shows (counts of cells with Δ val ≥ −t).
+
+| tolerance t (points) | no_path_cells | S2 | rule fires? |
+|---|---|---|---|
+| 0 (beats, or exactly equal) | 0/4 | 2/4 (DBLP +0.34; IMDB +0.00) | no |
+| 0.5 | 0/4 | 2/4 | no |
+| ≥ 0.56 (e.g. 1.0) | 2/4 at 1.0 (IMDB −0.90, LP −0.96) | 3/4 (+ ACM −0.56) | yes, for S2 only |
+
+- **What decides it:** whether ACM's S2 Δ val of −0.56 counts as a tie. In that cell S2 is below the control on all 5 seeds (0/5).
+- **"Or" across the two variants.** The card's "or" can be read per variant (as above) or per cell (either variant ties on that cell). The per-cell reading gives 2/4 cells at t = 0 and 4/4 at t = 1.0.
+- **Seeds 1–4 only** (seed 0 removed, caveat (c)):
+  - S2 Δ val is −0.32 / +0.50 / +0.31 / −3.27 (ACM / DBLP / IMDB / LP). That is 2/4 at t = 0 and 3/4 at t ≥ 0.32.
+  - no_path_cells is −1.31 / −3.45 / −0.11 / −0.90.
+- **Decision on "ties" is the author's.**
+  - With any tolerance below 0.56, the core-mechanism rule does not fire.
+  - With the −1.0 tolerance used above, it fires for S2 (learned fact maps) only, and never for path cells.
+
+### Caveats
+- **(a) No re-tuning.** h0only and lowtau ran on T-control's tuned configuration without re-tuning. A drop therefore mixes two effects: "diffusion helps", and "the config was tuned for a model with diffusion". The size of the h0only and lowtau drops is an upper bound on the value of smoothing, not a measurement of it. The same holds, more weakly, for `no_path_cells` and S2.
+- **(b) lowtau also freezes g's bias.** lowtau uses `optim.scalar_lr_scale 1e-9`, which freezes τ and also g's bias. It is not a pure fixed-τ test (no fixed-τ hook exists).
+- **(c) Selection optimism.** Seed 0 is the tuned trial itself, chosen as the best of 100 by its own validation score.
+  - In T-control's finals, seed 0 has the highest val on every cell: ACM 96.07, DBLP 96.61, IMDB 67.79, LP 73.70.
+  - Every variant's seed-0 pair therefore starts against an optimistically selected control. This biases the 5-seed Δ val against the variants.
+  - Seeds 1–4 only are given above. They shrink the S2 and `no_path_cells` gaps on ACM, DBLP and IMDB, and do not change any smoothing-rule verdict.
+
+First version: branch=wp-v4 sha=e5c810a28cfda97217f144f3889dd8caa3f323a4 card=docs/winplan/card_V4_diag.md base=88c0e9beea8b65884cc56696e2a89d877ecd95e7. The addendum is in the next commit on wp-v4.
