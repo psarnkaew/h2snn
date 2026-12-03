@@ -183,7 +183,9 @@ class _NSDEncoder(torch.nn.Module):
                 DiscreteDiagSheafDiffusion,
                 DiscreteGeneralSheafDiffusion,
             )
+            from src.baselines.adapters._nsd_fast_index import install as _fast_index
 
+            _fast_index()  # card SI: vectorised map index, same output (the vendor's per-edge loop was the bottleneck)
             builders = {
                 "DiagSheaf": DiscreteDiagSheafDiffusion,
                 "BundleSheaf": DiscreteBundleSheafDiffusion,
@@ -419,7 +421,9 @@ class NSDAdapter:
                 DiscreteDiagSheafDiffusion,
                 DiscreteGeneralSheafDiffusion,
             )
+            from src.baselines.adapters._nsd_fast_index import install as _fast_index
 
+            _fast_index()  # card SI: vectorised map index, same output (the vendor's per-edge loop was the bottleneck)
             builders = {
                 "DiagSheaf": DiscreteDiagSheafDiffusion,
                 "BundleSheaf": DiscreteBundleSheafDiffusion,
