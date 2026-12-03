@@ -573,14 +573,25 @@ class Hetero2NetAdapter:
                 yield batch.to(device, "y", "y_emb")
 
         with pushd_sys_path(VENDOR):
+            import hetero2net.utils as vendor_utils  # type: ignore[import-not-found]
             from hetero2net.utils import train_mini_batch  # type: ignore[import-not-found]
 
+            from src.baselines.minibatch import TUNED_NC_CLASS_WEIGHTS, ClassWeightedFunctional
+
             def train_epoch(epoch: int) -> float:
-                return train_mini_batch(model, optimizer, on_device(h2gb.epoch_batches(train_loader, state,
-                                                                                    plan.steps_per_epoch)),
-                                 device, p=float(params.get("p", 0.7)), metapaths=metapaths,
-                                 r=float(params.get("r", 0.5)), alpha=float(params.get("alpha", 0.2)),
-                                 beta=float(params.get("beta", 0.4)))
+                # AI4: their loop calls `F.cross_entropy` itself; on a class-weighted dataset its module's `F` is the
+                # weighted proxy for this call only (vendor file unchanged)
+                original_f = vendor_utils.F
+                if bundle.dataset in TUNED_NC_CLASS_WEIGHTS:
+                    vendor_utils.F = ClassWeightedFunctional(bundle.dataset)
+                try:
+                    return train_mini_batch(model, optimizer, on_device(h2gb.epoch_batches(train_loader, state,
+                                                                                        plan.steps_per_epoch)),
+                                     device, p=float(params.get("p", 0.7)), metapaths=metapaths,
+                                     r=float(params.get("r", 0.5)), alpha=float(params.get("alpha", 0.2)),
+                                     beta=float(params.get("beta", 0.4)))
+                finally:
+                    vendor_utils.F = original_f
 
             record = train_h2gb_epochs(model=model, plan=plan, train_epoch=train_epoch, evaluate=evaluate,
                                        subset_loader=subset_loader, subset_ids=subset_ids, val_loader=val_loader,

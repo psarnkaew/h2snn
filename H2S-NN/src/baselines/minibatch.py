@@ -92,6 +92,54 @@ def equal_hop_fanout(sizes: dict[str, list[int]]) -> dict[str, list[int]]:
     return out
 
 
+#: Spec AI4 (2026-12-03, deviation adopted after results): on these H2GB NC datasets every *tuned* method trains with
+#: H2GB's class-weighted cross-entropy, the dataset yaml's `model.loss_fun_weight` (IEEE-CIS-G: [1, 5]), as the
+#: published-configuration cells already did (card 17). Applied in the shared loops, identically for every method.
+TUNED_NC_CLASS_WEIGHTS: dict[str, tuple[float, ...]] = {"ieee-cis-g": (1.0, 5.0)}
+
+
+def tuned_nc_criterion(dataset: str, criterion: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+                       ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """`criterion` with the dataset's class weights (AI4); unchanged (the same object) on every other dataset. Only
+    `cross_entropy` (logits) and `nll_loss` (log-probabilities, ChebNetII) take weights here; anything else on a
+    weighted dataset is refused, so a new loss cannot silently skip the rule."""
+    import torch.nn.functional as F
+
+    weights = TUNED_NC_CLASS_WEIGHTS.get(dataset)
+    if weights is None:
+        return criterion
+    if criterion is F.cross_entropy or criterion is F.nll_loss:
+        base = criterion
+    else:
+        raise ValueError(f"{dataset}: class-weighted training (AI4) needs cross_entropy or nll_loss, got {criterion!r}.")
+    weight = torch.tensor(weights)
+
+    def weighted(scores: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return base(scores, target, weight=weight.to(device=scores.device, dtype=scores.dtype))
+
+    return weighted
+
+
+class ClassWeightedFunctional:
+    """`torch.nn.functional` with `cross_entropy` class-weighted (AI4), for a vendor training loop that calls
+    `F.cross_entropy` itself (Hetero2Net's `train_mini_batch`): bound as that module's `F` for the call only."""
+
+    def __init__(self, dataset: str) -> None:
+        import torch.nn.functional as F
+
+        self._weighted = tuned_nc_criterion(dataset, F.cross_entropy)
+
+    def __getattr__(self, name: str) -> Any:
+        import torch.nn.functional as F
+
+        return getattr(F, name)
+
+    def cross_entropy(self, scores: torch.Tensor, target: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if args or kwargs:
+            raise ValueError("ClassWeightedFunctional.cross_entropy takes (scores, target) only.")
+        return self._weighted(scores, target)
+
+
 @dataclass(frozen=True, slots=True)
 class MinibatchPlan:
     """How one baseline run on an H2GB NC dataset is batched (the budget table's row, one B chosen)."""
@@ -437,6 +485,8 @@ def train_minibatch_node_classification(
     if len(train_loader) != plan.steps_per_epoch:
         raise ValueError(f"training loader has {len(train_loader)} steps per pass; the plan needs "
                          f"{plan.steps_per_epoch}.")
+    if schedule is None:  # tuned cells only: a published cell keeps its source's loss (card 17)
+        criterion = tuned_nc_criterion(plan.dataset, criterion)
     best_monitor, best_epoch = float("-inf"), -1
     best_state: dict[str, torch.Tensor] | None = None
     for epoch in range(plan.epochs):
@@ -547,6 +597,7 @@ def train_index_minibatch(
 
     from src.evaluation.validation_subset import validation_subset
 
+    criterion = tuned_nc_criterion(plan.dataset, criterion)  # AI4
     order = TrainingOrder(train_idx.cpu(), base_seed)
     subset_idx = validation_subset(plan.dataset, val_idx, run_seed).to(val_idx.device)
 
@@ -665,7 +716,8 @@ def fit_homogeneous_on_hgt(bundle: Any, params: Any, *, fanout_method: str, seed
 
 
 __all__ = [
-    "CLASS_C_REFERENCE_METHOD", "LOADER_WORKERS", "batch_type_inputs", "equal_hop_fanout", "h2gb_input_dims", "H2GB_CONFIG_FOLDERS", "H2GB_CONFIG_METHODS", "MinibatchPlan", "SourceSchedule", "eval_loader",
+    "CLASS_C_REFERENCE_METHOD", "ClassWeightedFunctional", "LOADER_WORKERS", "TUNED_NC_CLASS_WEIGHTS",
+    "tuned_nc_criterion", "batch_type_inputs", "equal_hop_fanout", "h2gb_input_dims", "H2GB_CONFIG_FOLDERS", "H2GB_CONFIG_METHODS", "MinibatchPlan", "SourceSchedule", "eval_loader",
     "eval_steps", "evaluate_split", "fit_homogeneous_on_hgt", "h2gb_config_file", "h2gb_graph", "index_batches", "h2gb_sample_sizes", "hgb_homogeneous_batch", "hgt_loader",
     "is_eval_epoch", "is_source_step", "minibatch_plan", "repeat_fanout", "seed_rows", "stops_early",
     "train_index_minibatch",
