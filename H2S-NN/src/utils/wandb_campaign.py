@@ -167,6 +167,13 @@ OOT = "oot"  # author 2026-12-04: every attempt cut at the epoch time limit (`sr
 EPOCH_TIME_LIMIT = "epoch_time_limit"
 
 
+def all_attempts_cut(entries: Any) -> bool:
+    """Whether a cell with no successful trial is OOT: it has failed attempts and every one of them was cut at the
+    epoch time limit. A mix (some cut, some failed otherwise, e.g. out of memory) is a plain failure, not OOT."""
+    return bool(entries) and all(isinstance(e, dict) and isinstance(e.get("failure"), dict)
+                                 and e["failure"].get("condition") == EPOCH_TIME_LIMIT for e in entries)
+
+
 class TrialExceedsJobLimitError(RuntimeError):
     """The open attempt was started `MAX_UNFINISHED_ATTEMPTS` times and never finished (TSUBAME card T2)."""
 
@@ -774,8 +781,7 @@ def run_unit_sweep(
         json.dump(trial_records, handle, indent=2)
     if not trial_records:
         entries = final_state.get("failures", [])
-        if entries and all(isinstance(e, dict) and isinstance(e.get("failure"), dict)
-                           and e["failure"].get("condition") == EPOCH_TIME_LIMIT for e in entries):
+        if all_attempts_cut(entries):
             # Author 2026-12-04: every trial was cut at the 1 h epoch limit: the cell is OOT (out of time)
             final_state["line_status"] = OOT
             save_tuning_state(state_path, final_state)

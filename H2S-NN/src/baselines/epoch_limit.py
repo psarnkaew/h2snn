@@ -14,6 +14,12 @@ Two checks, both raising :class:`EpochTimeLimitError` in the training thread:
   into the training thread (`PyThreadState_SetAsyncExc`, the mechanism W&B uses to stop a pruned trial). Python
   delivers it at the next bytecode, so a long native call ends first; a training step is a few hundred ms.
 
+Limits (model-session review, 2026-12-04): a native call (CUDA or sparse op, long preprocessing) is cut only when it
+returns, and a broad `except Exception` around training would swallow the injected error, so the job's `h_rt` stays
+the hard fallback. A final seed that is cut is a failed seed (the launcher exits non-zero; no OOT, which is a tuning
+outcome). A cell is OOT only when every attempt was cut (`wandb_campaign.all_attempts_cut`); a mix of cuts and other
+failures is a plain failure.
+
 The error is a failed trial like any other (spec v1.16 K5): nothing reaches the Bayesian search, and
 `wandb_campaign.failure_details` names the condition `epoch_time_limit`.
 """

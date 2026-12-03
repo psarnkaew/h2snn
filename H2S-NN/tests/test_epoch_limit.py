@@ -6,7 +6,7 @@ from unittest import mock
 
 from src.baselines import epoch_limit
 from src.baselines.epoch_limit import EpochTimeLimitError, EpochWatchdog
-from src.utils.wandb_campaign import EPOCH_TIME_LIMIT, failure_details
+from src.utils.wandb_campaign import EPOCH_TIME_LIMIT, all_attempts_cut, count_failures, failure_details
 
 
 def _report(watch, epoch):
@@ -48,6 +48,24 @@ class EpochLimitTest(unittest.TestCase):
             _report(watch, 0)
         time.sleep(0.2)  # the thread has ended; nothing is injected after the fit returned
         self.assertEqual(EPOCH_TIME_LIMIT, epoch_limit.CONDITION)
+
+    def test_oot_only_when_every_attempt_was_cut(self):
+        cut = {"attempt_index": 0, "failure": {"condition": EPOCH_TIME_LIMIT, "value": 4000.0, "limit": 3600.0, "epoch": 1}}
+        other = {"attempt_index": 1, "error": "OutOfMemoryError"}  # no named condition
+        self.assertTrue(all_attempts_cut([cut, dict(cut, attempt_index=2)]))
+        self.assertFalse(all_attempts_cut([cut, other]))  # mixed: a plain failure, not OOT
+        self.assertFalse(all_attempts_cut([]))  # no failed attempt at all
+        self.assertEqual(count_failures([cut, other]), {EPOCH_TIME_LIMIT: 1, "other": 1})
+
+    def test_failure_crosses_the_worker_boundary_as_a_named_condition(self):
+        error = EpochTimeLimitError("slow")
+        error.epoch, error.value = 2, 4000.0
+        # the worker writes `failure_details(exc)` into its status file; the parent copies it into state["failures"]
+        from src.utils.wandb_campaign import record_failed_attempt
+        state = {}
+        record_failed_attempt(state, {"attempt_index": 0}, {"failure": failure_details(error)})
+        self.assertTrue(all_attempts_cut(state["failures"]))
+        self.assertEqual(state["failed_by_condition"], {EPOCH_TIME_LIMIT: 1})
 
 
 if __name__ == "__main__":
