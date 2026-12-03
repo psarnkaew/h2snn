@@ -119,3 +119,10 @@ You are the coding agent for H2S-NN cards V4 Stage 1b and V4-diag. Read, from de
 6. v4 freeze card (mini-batch support for structural_d3 if adopted; H2S-NN IEEE-CIS-G with weighted CE under AI4) only after the author picks the architecture.
 
 **Still open for the author:** Table 1 in the paper (own runs vs paper values for the "P" cells); whether PSHGCN ACM seed 0 (collapse, 78.36 on 5 seeds, 93.70 on 4) counts; `test_partO_reload` suite-only failure before any wp-v4 merge.
+
+## 8. Update 2026-12-04 (model session, new account)
+- **Spec 1.37** (author "เห็นด้วย" 2026-12-04): AJ1 epoch time limit + cell status OOT (tuned baselines only; printed `OOT`, not ranked); AJ2 freeze = v3b `999ec89` (epoch-limit, suite 1,038 OK at 29e0317; src diff baselines + wandb_campaign only; H2S-NN model unchanged); AJ3 Hetero²Net IEEE-CIS-G BatchNorm failures stay failed trials (no grid change).
+- **V4 state:** diagnostics A/C done (docs/winplan/v4_diag_report_2026-12-03.md; S2 "fires" only if "ties" tolerance ≥ 0.56, author to define; smoothing rule does not fire; no_path_cells worse everywhere, DBLP −5 is mostly early stopping). Interim table: docs/winplan/stage1b_interim_2026-12-03.md (not final). No §4 candidate yet.
+- **Auto finals:** lab cron */30 → `V4/tune4/auto_finals_once.sh` (finals at cap; `--force` from 2026-12-11 00:00 JST; off 2026-12-14; marker `.finals_submitted` 36 h; never runs the gate). Stop: delete the line in `crontab -e`. Log `V4/tune4/auto_finals.log`.
+- **Finals driver** uses sha 88c0e9b for T-controlS/T-allS and 21d560c for the other arms. stage1b_report.py now puts the S arms in §4.
+- **Open for the author:** tolerance for "ties" (S2); Table 1 P cells (own runs vs paper values); PSHGCN ACM seed 0; `test_partO_reload` before any wp-v4 merge; points balance check with ops.
