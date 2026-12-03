@@ -33,5 +33,11 @@
   - The NSD IEEE plain-CE task 9659596.1 was deleted.
 - NSD large NC: reopened on the merged code once the rebind time is confirmed (probe 2, job 9662411).
 
-## Results
-(filled as jobs end)
+## Results (2026-12-03 evening)
+- **Full suite (lab job 19859, `085a369`): 1032 tests OK.** The first run (19850) had 2 failures and 41 errors, all from an incomplete copy of `vendor/` on my side (HGB sub-folders missing) and the lab's file-descriptor limit in subprocess tests; nothing in the code.
+- **NSD (probe 9662654):** Laplacian rebind per batch 22 s → 0.01 s (first call 0.61 s) on H-Pokec; the cause was `pushd_sys_path` resolving every loaded module's path on Lustre once per batch (`085a369`), not the index loop alone. End-to-end NSD epoch time: not measured yet.
+- **Epoch times of the other baselines on the large NC graphs** (W&B, old runs): 0.0–1.0 min/epoch for most; HINormer oag-cs 4.1 and oag-eng 1.8 (cause unknown; profile job 9668105 queued); GAT H-Pokec and H2SGNN H-Pokec/ogbn-mag at batch 32: 4.1–4.6 (256 steps per epoch, not a bug as far as measured; the profile checks the whole-split evaluation at batch 32).
+- **MAGNN NC memory probe (9662393):** ogbn-mag, oag-cs, oag-eng: MemoryError of 4.9, 2.8 and 1.2 TiB; H-Pokec and IEEE-CIS-G: host process killed (-9); PDNS passed and is being tuned. N/A (OOM) entry is the model session's.
+- **H2G-former ogbn-mag:** seeds 0, 2, 3 rerunning (9662389, 24 h).
+- **IEEE-CIS-G re-tune (9667951):** queued; the group's slots are full (V4 15 tasks, ours 17).
+- **Dashboard login-node note:** `dash_status.py` segfaults on the login node when OpenBLAS starts 64 threads (RLIMIT_NPROC 150); run it with `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`. A failed run leaves the old `rs_t4.json`; check its timestamp before uploading.
