@@ -463,3 +463,10 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
   - Probe 9659662: the GPU sampler is 10.3× (H-Pokec), 4.7× (ogbn-mag) and 6.1× (PDNS) slower than the CPU sampler with 6 workers. CPU mean 0.03–0.1 s/batch, so sampling is not the bottleneck of these trials. Details: `docs/H2S-NN_cardGS_card.md`.
   - `t4_auto.py`: the six datasets were removed from `PAUSED`; NSD × {ogbn-mag, oag-cs, oag-eng, pdns, h-pokec} NC were added to `NA_TOKENS` (paused, not dropped; author decides). Backup `.bak_gs`.
   - The 02:00 cron pass had already resubmitted the cancelled lines: 9659595 (PDNS CSNN seeds 0–4), 9659596 (NSD IEEE-CIS-G, HiNormer oag-cs, CSNN and H2SGNN ogbn-mag), 9659597 (ChebNetII and H2SGNN H-Pokec), 9659598 (CSNN, GAT, NSD H-Pokec). So the pause was not in effect for that pass; cause not established. 9659598 task 3 (NSD H-Pokec) was deleted at 04:00.
+- **2026-12-03 10:00–10:40: baseline fixes** (author: "fix all of them, one corrected branch"). Card: `docs/H2S-NN_baseline_fixes_1203_card.md`; branch `baseline-fixes`.
+  - NSD slowness: vendor per-edge Python map index (5–6 s per call, about 18.8 s per batch rebind); vectorised fix (identical output). Probe 9662103, profile 9662411.
+  - IEEE-CIS-G: AI4 class-weighted CE for every tuned method (model session agreed; spec wording waits for the author). 9 cells re-tuned from `cells_tuning_ieee_ai4_1203.txt` (out dir and code `a20d790`); 9659596.1 (NSD IEEE, plain CE) deleted.
+  - H2G-former ogbn-mag: seeds 0, 2, 3 had been killed at a 12 h h_rt; rerun at 24 h, job 9662389.
+  - HetSheaf PDNS: seed 3 diverges (NaN, deterministic); reported as 4 of 5 seeds.
+  - MAGNN: LP list `cells_tuning_magnn_lp_1203.txt` added to `t4_auto`; NC memory probe job 9662393.
+  - `t4_auto.py`: new BASE entries (MAGNN LP, IEEE AI4), `AI4_TOKENS` skip; backups `.bak_magnn`.
