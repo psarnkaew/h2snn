@@ -62,6 +62,39 @@ class BaselineFixes1203Test(unittest.TestCase):
         with self.assertRaises(KeyError):
             compute_left_right_map_index(torch.tensor([[0, 1], [1, 2]]), True)  # (2, 1) missing, as the vendor's dict
 
+    def test_si_vectorised_map_index_equals_the_real_vendor_function(self):
+        """Condition of the model-session review: compare with the vendor's own function, not a copy of its logic.
+        Duplicated undirected pairs (every pair twice, both directions) keep the vendor's own asserts true and test
+        'the last duplicate wins'."""
+        from torch_geometric.utils import to_undirected
+
+        from src.baselines.adapters._nsd_fast_index import compute_left_right_map_index
+        from src.baselines.runtime import pushd_sys_path
+
+        try:
+            with pushd_sys_path("nsd"):
+                from lib.laplace import compute_left_right_map_index as vendor  # type: ignore[import-not-found]
+                if getattr(vendor, "__module__", "") != "lib.laplace":
+                    self.skipTest("the vendor function is already replaced in this process")
+                g = torch.Generator().manual_seed(2)
+                ei = torch.randint(0, 60, (2, 500), generator=g)
+                ei = to_undirected(ei[:, ei[0] != ei[1]])
+                dup = torch.cat([ei, ei], dim=1)
+                dup = dup[:, torch.randperm(dup.size(1), generator=g)]
+                for graph in (ei, dup):
+                    for full in (True, False):
+                        want = vendor(graph, full_matrix=full)
+                        got = compute_left_right_map_index(graph, full)
+                        self.assertTrue(all(torch.equal(a, b) for a, b in zip(want, got)), (graph.size(1), full))
+        except (FileNotFoundError, ImportError) as exc:
+            self.skipTest(f"NSD vendor clone not available: {exc}")
+
+    def test_ai4_criterion_identity_the_adapters_pass(self):
+        """The loops gate on `criterion is F.cross_entropy / F.nll_loss`; the shared default must be that object."""
+        from src.baselines.training import node_classification_criterion
+
+        self.assertIs(node_classification_criterion(False), F.cross_entropy)
+
 
 if __name__ == "__main__":
     unittest.main()
