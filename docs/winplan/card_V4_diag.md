@@ -6,6 +6,15 @@ Author decision, 2026-12-03: do everything now. The design session will be hande
 - **Rules:** card V4 and card V4 Stage 1b (validation selects; test-selected finals are labelled; one architecture for every dataset; cut-off 2026-12-11 00:00 JST).
 - **Jobs:** short (h_rt ≤ 12 h) and not chained more than 2 rounds. A long held chain locks a TSUBAME point deposit, which is why the earlier V4 chain was cancelled.
 
+## Author decision 2026-12-03: structural input is part of the model
+If `featureless_init: structural_d3` is adopted, it is **a component of H2S-NN itself**: the input encoder for featureless node types.
+- **Every dataset and task:** HGB NC/LP, Freebase, H2GB (mini-batch included) and GC (a no-op where every type has features).
+- **The paper** states it in the method section. It is not a per-dataset option, and it is not given to the baselines (they keep their own published inputs).
+- **Consequences:**
+  - the v4 freeze card must add mini-batch support (features computed once on the full training graph; the LP message graph only);
+  - the fairness note becomes a method statement, not an open question;
+  - an arm with `structural_d3` competes under the same §4 rule as every other arm.
+
 ## Phase 1: submit at once (no new code)
 1. **Finals.** Run `finals_and_report.sh finals --force` for the 13 sweeps that are at or within 1 trial of their cap. Each gets val-selected and test-selected finals on seeds 1–4.
 2. **Resubmit the unfinished sweeps** to their cap:

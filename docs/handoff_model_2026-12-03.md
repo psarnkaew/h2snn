@@ -28,6 +28,15 @@ You are the **model session** (design + spec owner) in the worktree `/mnt/data/p
 - **"Best baseline" in our result tables = the best of OUR OWN runs** (tuned cells and card PUB re-runs, 5 seeds), not paper values (author, 2026-12-03). Whether the paper's Table 1 also switches from "P = paper value" is still open.
 - **Labels as input:** allowed (11-29), not yet used in v4.
 
+## Author decision 2026-12-03: structural input is part of the model
+If `featureless_init: structural_d3` is adopted, it is **a component of H2S-NN itself**: the input encoder for featureless node types.
+- **Every dataset and task:** HGB NC/LP, Freebase, H2GB (mini-batch included) and GC (a no-op where every type has features).
+- **The paper** states it in the method section. It is not a per-dataset option, and it is not given to the baselines (they keep their own published inputs).
+- **Consequences:**
+  - the v4 freeze card must add mini-batch support (features computed once on the full training graph; the LP message graph only);
+  - the fairness note becomes a method statement, not an open question;
+  - an arm with `structural_d3` competes under the same §4 rule as every other arm.
+
 ## 3. Where the work is
 - **Code:** branch `wp-v4`, worktree `/mnt/data/peeradon/h2snn-wpv4`, base v3b `fe25277`.
   - Options: `sheaf_stalk_dim` (V1), `geom_dropout` (V2), `featureless_init` / `featureless_anchor_weight` (V3), `num_solves` (V4b).
