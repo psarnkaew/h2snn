@@ -77,6 +77,11 @@ ARMS: dict[str, dict[str, Any]] = {
     "T-all": {"switches": {"sheaf_stalk_dim": 4, "num_solves": 2, "featureless_init": "type_only"},
               "extra": {"geom_dropout": {"values": ["off", 0.0, 0.2, 0.5, 0.8]},
                         "featureless_anchor_weight": {"values": [1.0, 0.2, 0.05]}}},
+    # Card V4-S (2026-12-03): structural D3 input for featureless types.
+    "T-controlS": {"switches": {"featureless_init": "structural_d3"}, "extra": {}},
+    "T-allS": {"switches": {"sheaf_stalk_dim": 4, "num_solves": 2, "featureless_init": "structural_d3"},
+               "extra": {"geom_dropout": {"values": ["off", 0.0, 0.2, 0.5, 0.8]},
+                         "featureless_anchor_weight": {"values": [1.0, 0.2, 0.05]}}},
 }
 
 
