@@ -91,7 +91,7 @@ class CampaignUnit:
 
 def failure_details(exc: BaseException) -> dict[str, Any] | None:
     """The named condition of a failed trial (spec v1.16 K5): a stop condition (`tau`,
-    `log_weight_range`, `non_finite_log_weight`, `non_finite_loss`) or `T_max`, with its value
+    `log_weight_range`, `non_finite_log_weight`, `non_finite_loss`), `T_max` or `epoch_time_limit`, with its value
     and epoch; None for any other error (still a failed trial, recorded by its message)."""
     from src.models.anchored_solve import PCGConvergenceError, StopConditionError
 
@@ -99,6 +99,10 @@ def failure_details(exc: BaseException) -> dict[str, Any] | None:
         return {"condition": getattr(exc, "condition", "T_max"),
                 "value": getattr(exc, "value", None), "limit": getattr(exc, "limit", None),
                 "epoch": getattr(exc, "epoch", None)}
+    from src.baselines.epoch_limit import EpochTimeLimitError
+
+    if isinstance(exc, EpochTimeLimitError):  # author 2026-12-04: one epoch took over 1 h
+        return {"condition": exc.condition, "value": exc.value, "limit": exc.limit, "epoch": exc.epoch}
     return None
 
 
@@ -159,6 +163,8 @@ def is_sweep_prune(exc: BaseException) -> bool:
 #: the line ends with `line_status` = `exceeds_24h`. States without the key (written before T2) count 0.
 MAX_UNFINISHED_ATTEMPTS = 2
 EXCEEDS_24H = "exceeds_24h"
+OOT = "oot"  # author 2026-12-04: every attempt cut at the epoch time limit (`src/baselines/epoch_limit.py`)
+EPOCH_TIME_LIMIT = "epoch_time_limit"
 
 
 class TrialExceedsJobLimitError(RuntimeError):
@@ -767,6 +773,13 @@ def run_unit_sweep(
     with (seed_dir / f"tuning_trials_{unit_token}.json").open("w", encoding="utf-8") as handle:
         json.dump(trial_records, handle, indent=2)
     if not trial_records:
+        entries = final_state.get("failures", [])
+        if entries and all(isinstance(e, dict) and isinstance(e.get("failure"), dict)
+                           and e["failure"].get("condition") == EPOCH_TIME_LIMIT for e in entries):
+            # Author 2026-12-04: every trial was cut at the 1 h epoch limit: the cell is OOT (out of time)
+            final_state["line_status"] = OOT
+            save_tuning_state(state_path, final_state)
+            raise RuntimeError(f"{OOT}: all {len(entries)} attempts of {state_path} were cut at the epoch time limit")
         raise RuntimeError(
             f"No W&B trials succeeded for run {unit.run_index}; "
             f"{final_state.get('failed_trials', 0)} isolated worker attempts failed. "

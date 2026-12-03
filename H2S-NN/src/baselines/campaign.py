@@ -20,12 +20,14 @@ which is affordable; the repeated-CV script remains available as a secondary pro
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from src.baselines.budget import TASK_EPOCHS, batch_plan, record_budget
+from src.baselines.epoch_limit import EpochWatchdog
 from src.baselines.link_audit import record_link_split_overlap
 from src.baselines.progress import EpochReport
 from src.baselines.protocol import (
@@ -36,6 +38,7 @@ from src.baselines.protocol import (
 )
 from src.baselines.registry import get_adapter, unsupported_reason
 from src.baselines.runtime.dependencies import dgl_cuda_report, groups_for
+from src.configs.config import default_eval_period
 from src.utils.run_reports import default_monitor_for_task
 from src.utils.wandb_campaign import CampaignUnit
 
@@ -273,14 +276,19 @@ def fit_cell(
     from src.baselines.progress import StoppedEpoch
 
     stopped = StoppedEpoch(report)  # card 16 part 2: the epoch the run stopped at goes on the record
-    baseline_params = BaselineParams(values=values, source=source, report=stopped)
-    record = adapter.fit_task(
-        bundle,
-        baseline_params,
-        task=cell.task,
-        seed=seed,
-        device=device,
-    )
+    # Author 2026-12-04: a tuned trial or final seed whose epoch takes over 1 h is cut (a failed trial,
+    # condition `epoch_time_limit`); published-parameter runs are not trials and are not cut.
+    watch = None if source == "published" else EpochWatchdog(
+        stopped, epochs_per_report=default_eval_period(cell.dataset) if cell.task == NODE_CLASSIFICATION else 1)
+    baseline_params = BaselineParams(values=values, source=source, report=watch or stopped)
+    with watch or contextlib.nullcontext():
+        record = adapter.fit_task(
+            bundle,
+            baseline_params,
+            task=cell.task,
+            seed=seed,
+            device=device,
+        )
     record.setdefault("model", cell.model)
     record.setdefault("dataset", cell.dataset)
     record.setdefault("task", cell.task)
