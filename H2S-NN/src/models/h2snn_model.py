@@ -43,6 +43,7 @@ from src.models.map_operators import (
     orthonormal_subspaces,
     skew_from_coefficients,
 )
+from src.data.featureless_features import structural_dim, structural_features
 from src.models.anchored_solve import (LogWeightRangeStopError, NonFiniteLogWeightError,
                                        PCGConvergenceError, SolveStats, TauStopError,
                                        anchored_solve, solver_tolerance)
@@ -396,6 +397,16 @@ _LINK_PREDICTION = "link_prediction"
 _GRAPH_CLASSIFICATION = "graph_classification"
 
 
+def multiscale_representation(x_star: torch.Tensor, h0: torch.Tensor, tau: torch.Tensor,
+                              alpha_low: torch.Tensor, alpha_high: torch.Tensor) -> torch.Tensor:
+    """v4-lean C: `alpha_low * x* + alpha_high * (h0 - x*) / tau`. From the anchored solve
+    `(I + tau L) y = h0`, `(h0 - x*) / tau` is the node rows of `L y`, the sheaf disagreement (the high-pass
+    part). `tau` is detached and floored at 1e-2, so the readout opens no second `1/tau` gradient path into
+    `theta_tau`. At `alpha_low = 1`, `alpha_high = 0` it returns `x*` exactly."""
+    tau_safe = tau.detach().clamp_min(1e-2)
+    return alpha_low * x_star + alpha_high * ((h0 - x_star) / tau_safe)
+
+
 class H2SNN(nn.Module):
     def __init__(self, config: TrainConfig, dims: ModelDims) -> None:
         super().__init__()
@@ -421,7 +432,19 @@ class H2SNN(nn.Module):
 
         self.node_encoder: TypeSpecificNodeEncoder | None = None
         self.identity_embedding: nn.Embedding | None = None
-        if dims.in_channels == 0:
+        # v4-lean D: featureless types read the D3 structural features beside their embedding (also on
+        # all-featureless graphs, which then use the type encoder instead of the plain embedding); B: the
+        # node-classification label input.
+        self.num_relations = dims.num_relations
+        self.num_node_types = dims.num_node_types
+        self.hybrid = model_config.featureless_init == "hybrid_d3"
+        self.label_reuse = (model_config.use_label_reuse
+                            and config.data.task_type == "node_classification")
+        self._structural_cache: tuple[tuple, torch.Tensor] | None = None
+        if self.label_reuse and dims.in_channels == 0 and not self.hybrid:
+            raise ValueError("model.use_label_reuse needs a node encoder: a graph without any node "
+                             "features takes it with model.featureless_init: hybrid_d3.")
+        if dims.in_channels == 0 and not self.hybrid:
             if dims.num_nodes is None:
                 raise ValueError("ModelDims.num_nodes is required when in_channels == 0.")
             self.identity_embedding = nn.Embedding(dims.num_nodes, d)
@@ -435,6 +458,11 @@ class H2SNN(nn.Module):
                 type_num_nodes=dims.type_num_nodes,
                 type_offsets=dims.type_offsets,
                 input_dropout=model_config.input_dropout,
+                featureless_init=model_config.featureless_init,
+                structural_dim=(structural_dim(dims.num_relations, dims.num_node_types)
+                                if self.hybrid else 0),
+                emb_dropout=model_config.emb_dropout,
+                label_dim=dims.num_classes if self.label_reuse else 0,
             )
         self.relation_embedding = nn.Embedding(dims.num_relations, model_config.d_r)
         # rho(r) = r relations of the data's fact layer (the GC path builder needs them).
@@ -518,6 +546,7 @@ class H2SNN(nn.Module):
                 input_dim=representation_dim,
                 decoder_type=config.data.decoder_type,
                 num_relations=dims.num_target_relations,
+                shared_head=model_config.lp_shared_head,
             )
         elif self.task_type == _GRAPH_CLASSIFICATION:
             self.graph_readout = GraphReadout(
@@ -532,6 +561,12 @@ class H2SNN(nn.Module):
                 nn.Dropout(model_config.classifier_dropout),
                 nn.Linear(model_config.classifier_hidden_dim, dims.num_classes),
             )
+        # v4-lean C: the signed low / high readout weights (own optimizer group, no weight decay).
+        self.alpha_low: nn.Parameter | None = None
+        self.alpha_high: nn.Parameter | None = None
+        if model_config.multiscale_readout:
+            self.alpha_low = nn.Parameter(torch.ones(d))
+            self.alpha_high = nn.Parameter(torch.zeros(d))
         # v3-B (created last, as before the legacy removal). tau = exp(theta_tau),
         # theta_tau = log(tau_init), own optimizer group (D-B4). The arm `free_cell_maps` has one
         # free orthogonal map per fact-cell incidence (hop positions 0..L_max-1; Thm 3 control).
@@ -648,18 +683,56 @@ class H2SNN(nn.Module):
             scalars.append(self.path_log_weight)
         return scalars
 
+    def alpha_parameters(self) -> list[nn.Parameter]:
+        """v4-lean C: `alpha_low`, `alpha_high` (empty when the multi-scale readout is off); the optimizer
+        gives them a base-lr group without weight decay."""
+        return [p for p in (self.alpha_low, self.alpha_high) if p is not None]
+
+    def embedding_row_parameters(self) -> list[nn.Parameter]:
+        """v4-lean D: the per-node embedding rows (`Embedding.weight`) of the featureless types under
+        `featureless_init: hybrid_d3` (empty otherwise); `model.emb_weight_decay` gives them a group."""
+        if not self.hybrid or self.node_encoder is None:
+            return []
+        return [module[0].weight for module in self.node_encoder.identity_embeddings
+                if isinstance(module, nn.Sequential)]
+
     # ------------------------------------------------------------------ inputs
     def encode_nodes(self, x: torch.Tensor, node_type: torch.Tensor,
-                     global_node_id: torch.Tensor | None = None) -> torch.Tensor:
+                     global_node_id: torch.Tensor | None = None,
+                     label_full: torch.Tensor | None = None) -> torch.Tensor:
         """`h0`. `global_node_id` (Part MB): rows of a batch of scopes -> node ids of the whole
-        graph, for the per-node embeddings of featureless types; None in full batch."""
+        graph, for the per-node embeddings of featureless types; None in full batch. `label_full` (v4-lean
+        B): `[N, num_classes]` visible label rows (None = no label input)."""
         if self.node_encoder is not None:
+            extra: dict[str, torch.Tensor] = {}
+            if self.hybrid:
+                extra["structural"] = self._structural_inputs()
+            if label_full is not None:
+                extra["label_full"] = label_full
             if global_node_id is None:
-                return self.node_encoder(x, node_type)
-            return self.node_encoder(x, node_type, global_node_id)
+                return self.node_encoder(x, node_type, **extra)
+            return self.node_encoder(x, node_type, global_node_id, **extra)
         if global_node_id is None:
             return self.identity_embedding.weight  # type: ignore[union-attr]
         return self.identity_embedding.weight[global_node_id]  # type: ignore[union-attr]
+
+    def set_structural_graph(self, edge_index: torch.Tensor, edge_type: torch.Tensor,
+                             node_type: torch.Tensor) -> None:
+        """v4-lean D: the D3 features of the graph the model propagates on (node classification: the fact
+        graph; link prediction: the training message graph, so no held-out edge enters), computed once per
+        edge set (CPU) and kept on its device."""
+        key = (edge_index.data_ptr(), tuple(edge_index.shape), edge_type.data_ptr(),
+               int(node_type.numel()))
+        if self._structural_cache is not None and self._structural_cache[0] == key:
+            return
+        feats = structural_features(edge_index.detach().cpu(), edge_type.detach().cpu(),
+                                    self.num_relations, node_type.detach().cpu(), self.num_node_types)
+        self._structural_cache = (key, torch.from_numpy(feats).to(edge_index.device))
+
+    def _structural_inputs(self) -> torch.Tensor:
+        if self._structural_cache is None:
+            raise ValueError("featureless_init hybrid_d3: call set_structural_graph first.")
+        return self._structural_cache[1]
 
     def geometry_inputs(self, h0: torch.Tensor, edge_index: torch.Tensor,
                         edge_type: torch.Tensor) -> torch.Tensor:
@@ -734,11 +807,18 @@ class H2SNN(nn.Module):
         epoch: int = -1,
         global_node_id: torch.Tensor | None = None,
         scope_index: ScopeIndex | None = None,
+        label_full: torch.Tensor | None = None,
     ) -> EncodedState:
         """Shared encoder for all three tasks (a graph batch is one disjoint union). `epoch` sets
         the anchored solver's tolerance (fixed schedule; -1 = the final tolerance);
-        `global_node_id` maps a batch of scopes to the whole graph's node ids (Part MB)."""
-        h0 = self.encode_nodes(x, node_type, global_node_id)
+        `global_node_id` maps a batch of scopes to the whole graph's node ids (Part MB). `label_full`:
+        v4-lean B label rows (full batch node classification)."""
+        if self.hybrid or label_full is not None:
+            if scope_index is not None or global_node_id is not None:
+                raise ValueError("v4-lean D (hybrid_d3) and B (label reuse) refuse mini-batch scopes.")
+            if self.hybrid:
+                self.set_structural_graph(edge_index, edge_type, node_type)
+        h0 = self.encode_nodes(x, node_type, global_node_id, label_full=label_full)
         if self.h0_only:
             return EncodedState(h0=h0, x_star=h0, representation=h0, operator=None)
         return self._encode_anchored(h0, edge_index, edge_type, face_groups, num_nodes, epoch,
@@ -912,7 +992,10 @@ class H2SNN(nn.Module):
                 num_nodes=num_nodes, groups=groups, global_node_id=global_node_id,
                 tau=self.tau().detach())  # type: ignore[union-attr]
         x_star = y_star[:num_nodes]
-        parts = [x_star, h0] if self.ego_head else [x_star]
+        x_read = x_star
+        if self.alpha_low is not None:  # v4-lean C
+            x_read = multiscale_representation(x_star, h0, self.tau(), self.alpha_low, self.alpha_high)
+        parts = [x_read, h0] if self.ego_head else [x_read]
         if arm == "instance_features":
             parts.append(self._instance_features(h0, maps, edge_index, groups, betas, num_nodes))
         tau = self.tau().detach()  # type: ignore[union-attr]
@@ -938,10 +1021,14 @@ class H2SNN(nn.Module):
                 f"forward() is the node-classification head; this model was built for "
                 f"'{self.task_type}' (use encode() with link_readout / graph_readout)."
             )
+        label_full = None
+        if data.label_input is not None:  # v4-lean B: the visible label rows of the target nodes
+            label_full = data.x.new_zeros(data.num_nodes, data.label_input.size(1))
+            label_full[data.target_indices] = data.label_input.to(label_full.dtype)
         encoded = self.encode(
             data.x, data.node_type, data.edge_index, data.edge_type, data.face_groups,
             data.num_nodes, epoch=epoch, global_node_id=data.global_node_id,
-            scope_index=data.scope_index,
+            scope_index=data.scope_index, label_full=label_full,
         )
         logits = self.readout(encoded.representation[data.target_indices])
         operator = encoded.operator

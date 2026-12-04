@@ -1438,8 +1438,52 @@ class ModelConfig:
     # log_weight_range_stop raise (StopConditionError), as T_max does. Fixed, never tuned.
     tau_stop: float = 50.0
     log_weight_range_stop: float = 30.0
+    # Win-plan v4-lean (Step 2B), all off by default (bit-identical to fe25277; `V4_LEAN_KEYS`):
+    # A: True = the link head scores the encoder output directly (no Linear + GELU endpoint projection;
+    # DistMult initialised xavier_normal_(gain 1.414) as in the baselines' SharedLinkHead).
+    lp_shared_head: bool = False
+    # B: True = masked training-label reuse (full-batch node classification): a fraction `label_mask_rate`
+    # of the training nodes is masked each epoch (loss on them only), the others feed their label to h0.
+    use_label_reuse: bool = False
+    label_mask_rate: float = 0.5
+    # C: True = the head reads alpha_low * x* + alpha_high * (h0 - x*) / tau (alpha init 1 / 0).
+    multiscale_readout: bool = False
+    # D: "hybrid_d3" = a featureless type reads LN(Linear(D3 structural features)) + dropout(LN(Emb_t)).
+    featureless_init: str = "embedding"
+    emb_dropout: float = 0.0
+    # D: weight decay of the per-node embedding rows only (own optimizer group); None = the base group.
+    emb_weight_decay: float | None = None
+
+    def v4_lean_keys_on(self) -> tuple[str, ...]:
+        """The v4-lean keys set to a value other than off (names); empty = the fe25277 model."""
+        return tuple(path[-1] for path, off in V4_LEAN_KEYS
+                     if getattr(self, path[-1]) != off
+                     or isinstance(getattr(self, path[-1]), bool) != isinstance(off, bool))
+
+    def _validate_v4_lean(self) -> None:
+        for name in ("lp_shared_head", "use_label_reuse", "multiscale_readout"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"model.{name} must be a boolean, got {getattr(self, name)!r}.")
+        rate = self.label_mask_rate
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not 0.0 < rate < 1.0:
+            raise ValueError(f"model.label_mask_rate must be in (0, 1), got {rate!r}.")
+        if (not isinstance(self.featureless_init, str)
+                or self.featureless_init not in V4_LEAN_FEATURELESS_INITS):
+            raise ValueError(f"model.featureless_init must be one of {V4_LEAN_FEATURELESS_INITS}, "
+                             f"got {self.featureless_init!r}.")
+        drop = self.emb_dropout
+        if isinstance(drop, bool) or not isinstance(drop, (int, float)) or not 0.0 <= drop < 1.0:
+            raise ValueError(f"model.emb_dropout must be in [0, 1), got {drop!r}.")
+        decay = self.emb_weight_decay
+        if decay is not None and (isinstance(decay, bool) or not isinstance(decay, (int, float))
+                                  or not decay >= 0.0):
+            raise ValueError(f"model.emb_weight_decay must be None or a number >= 0, got {decay!r}.")
+        if self.featureless_init != "hybrid_d3" and (drop != 0.0 or decay is not None):
+            raise ValueError("model.emb_dropout and model.emb_weight_decay need "
+                             "model.featureless_init: hybrid_d3.")
 
     def __post_init__(self) -> None:
+        self._validate_v4_lean()
         if self.graph_pooling not in GRAPH_POOLINGS:
             raise ValueError(
                 f"model.graph_pooling must be one of {GRAPH_POOLINGS}, got {self.graph_pooling!r}.")
@@ -1530,6 +1574,14 @@ class ModelConfig:
             solver_max_iterations=raw.get("solver_max_iterations", 100),
             tau_stop=float(raw.get("tau_stop", 50.0)),
             log_weight_range_stop=float(raw.get("log_weight_range_stop", 30.0)),
+            # v4-lean: not cast, validated in __post_init__.
+            lp_shared_head=raw.get("lp_shared_head", False),
+            use_label_reuse=raw.get("use_label_reuse", False),
+            label_mask_rate=raw.get("label_mask_rate", 0.5),
+            multiscale_readout=raw.get("multiscale_readout", False),
+            featureless_init=raw.get("featureless_init", "embedding"),
+            emb_dropout=raw.get("emb_dropout", 0.0),
+            emb_weight_decay=raw.get("emb_weight_decay", None),
         )
 
 
@@ -1721,6 +1773,30 @@ class TrainConfig:
             raise ValueError(
                 f"ablation.fact_maps_identity is defined for model.arm in {IDENTITY_MAP_ARMS} (S2, S0; "
                 f"spec 1.23), got {self.model.arm!r}.")
+        self._validate_v4_lean_scope()
+
+    def _validate_v4_lean_scope(self) -> None:
+        """v4-lean scope (Step 2B): full-batch node classification and link prediction. B is a no-op on
+        link prediction and graph classification (it only acts in the node-classification trainer); D
+        refuses graph classification and mini-batch scopes; B refuses mini-batch node classification;
+        A is the link head's key (a no-op elsewhere)."""
+        model, task = self.model, self.data.task_type
+        minibatch = self.data.training_mode == "minibatch"
+        if model.use_label_reuse and task == "node_classification" and minibatch:
+            raise ValueError("model.use_label_reuse (v4-lean B) refuses data.training_mode: minibatch.")
+        if model.featureless_init != "embedding":
+            if task == "graph_classification":
+                raise ValueError("model.featureless_init: hybrid_d3 (v4-lean D) refuses graph classification.")
+            if minibatch:
+                raise ValueError("model.featureless_init: hybrid_d3 (v4-lean D) refuses "
+                                 "data.training_mode: minibatch.")
+        if model.lp_shared_head and (self.ablation.ego_head or self.model.arm == "instance_features"):
+            raise ValueError("model.lp_shared_head (v4-lean A) refuses ablation.ego_head and "
+                             "model.arm: instance_features (the head input must be d wide).")
+        if model.multiscale_readout and (self.ablation.ego_head or self.ablation.h0_only_readout
+                                         or self.model.arm == "instance_features"):
+            raise ValueError("model.multiscale_readout (v4-lean C) refuses ablation.ego_head, "
+                             "ablation.h0_only_readout and model.arm: instance_features.")
 
     @property
     def exp_dir(self) -> Path:
@@ -1793,6 +1869,21 @@ REGULARISATION_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("checkpoint_smoothing",), 1),
 )
 FULL_BATCH_NC_ONLY_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = REGULARISATION_PACK_KEYS[1:]
+#: Win-plan v4-lean (Step 2B): every new model key with its off value (each off = bit-identical to fe25277).
+#: A `lp_shared_head` (LP head parity with the baselines), B `use_label_reuse` / `label_mask_rate` (masked
+#: training-label reuse; full-batch node classification), C `multiscale_readout` (signed low/high readout),
+#: D `featureless_init: hybrid_d3` / `emb_dropout` / `emb_weight_decay` (structural + per-node embedding for
+#: featureless types). Full-batch node classification and link prediction only (D), B full-batch NC only.
+V4_LEAN_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
+    (("model", "lp_shared_head"), False),
+    (("model", "use_label_reuse"), False),
+    (("model", "label_mask_rate"), 0.5),
+    (("model", "multiscale_readout"), False),
+    (("model", "featureless_init"), "embedding"),
+    (("model", "emb_dropout"), 0.0),
+    (("model", "emb_weight_decay"), None),
+)
+V4_LEAN_FEATURELESS_INITS: tuple[str, ...] = ("embedding", "hybrid_d3")
 
 
 def pack_setting(cfg: Any, path: tuple[str, ...]) -> Any:
@@ -1827,7 +1918,7 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
     values: the view the tuning fingerprints hash, so a configuration without the pack keeps its
     `b0f13fb` fingerprint (existing sweeps resume unchanged). A key set to another value stays."""
     out = dict(payload)
-    for path, off in REGULARISATION_PACK_KEYS:
+    for path, off in REGULARISATION_PACK_KEYS + V4_LEAN_KEYS:
         *sections, key = path
         parent: Any = out
         for name in sections:
@@ -1838,7 +1929,8 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
             child = dict(child)  # copied: the caller's payload is not changed
             parent[name] = child
             parent = child
-        if parent is not None and key in parent and parent[key] == off and not isinstance(parent[key], bool):
+        if (parent is not None and key in parent and parent[key] == off
+                and isinstance(parent[key], bool) == isinstance(off, bool)):
             del parent[key]
     return out
 

@@ -22,6 +22,14 @@ class TypeSpecificNodeEncoder(nn.Module):
     `input_dropout` (card 23 C1, `model.input_dropout`): dropout on each featured type's raw
     features before its `Linear`; featureless types are untouched. At 0 (the default) the call
     is skipped, so no RNG is consumed and the forward is that of `b0f13fb`.
+
+    v4-lean (all off by default, then the module and its forward are those of `fe25277`):
+    `featureless_init="hybrid_d3"` (D): a featureless type reads
+    `LN(Linear(structural D3 features)) + dropout(LN(Emb_t[id]), emb_dropout)`; featured types are
+    unchanged. `label_dim > 0` (B): a zero-initialised `Linear(label_dim, d, bias=False)` adds
+    `W_label y` to every node's pre-activation (after the LayerNorm and the type embedding, before the
+    GELU); `y` is the node's visible label row (zero for every node but the training nodes whose label is
+    shown), passed to `forward` as `label_full`.
     """
 
     def __init__(
@@ -34,8 +42,21 @@ class TypeSpecificNodeEncoder(nn.Module):
         type_num_nodes: tuple[int, ...] | None = None,
         type_offsets: tuple[int, ...] | None = None,
         input_dropout: float = 0.0,
+        featureless_init: str = "embedding",
+        structural_dim: int = 0,
+        emb_dropout: float = 0.0,
+        label_dim: int = 0,
     ) -> None:
         super().__init__()
+        if featureless_init not in ("embedding", "hybrid_d3"):
+            raise ValueError(f"featureless_init must be 'embedding' or 'hybrid_d3', got "
+                             f"{featureless_init!r}.")
+        if featureless_init == "hybrid_d3" and structural_dim < 1:
+            raise ValueError("featureless_init hybrid_d3 needs structural_dim >= 1.")
+        if not 0.0 <= float(emb_dropout) < 1.0:
+            raise ValueError(f"emb_dropout must be in [0, 1), got {emb_dropout}.")
+        self.featureless_init = featureless_init
+        self.emb_dropout = float(emb_dropout)
         if not 0.0 <= float(input_dropout) < 1.0:
             raise ValueError(f"input_dropout must be in [0, 1), got {input_dropout}.")
         self.input_dropout = float(input_dropout)
@@ -87,13 +108,22 @@ class TypeSpecificNodeEncoder(nn.Module):
                         nn.LayerNorm(hidden_dim),
                     )
                 )
+                if featureless_init == "hybrid_d3":  # v4-lean D: the D3 branch beside the embedding
+                    self.encoders[-1] = nn.Sequential(nn.Linear(structural_dim, hidden_dim),
+                                                      nn.LayerNorm(hidden_dim))
 
         self.type_embeddings = nn.Embedding(num_node_types, hidden_dim)
         self.activation = nn.GELU()
         self.dropout = nn.Dropout(dropout)
+        self.label_encoder: nn.Linear | None = None
+        if label_dim > 0:  # v4-lean B: zero-initialised, so the model starts without label input
+            self.label_encoder = nn.Linear(label_dim, hidden_dim, bias=False)
+            nn.init.zeros_(self.label_encoder.weight)
 
     def forward(self, x: torch.Tensor, node_type: torch.Tensor,
-                global_node_id: torch.Tensor | None = None) -> torch.Tensor:
+                global_node_id: torch.Tensor | None = None,
+                structural: torch.Tensor | None = None,
+                label_full: torch.Tensor | None = None) -> torch.Tensor:
         """`global_node_id` (Part MB, MB1): each row's node id in the whole graph, for a batch of
         scopes; featureless types then read the embedding row of that id. None: rows are the
         node ids (full batch)."""
@@ -120,7 +150,17 @@ class TypeSpecificNodeEncoder(nn.Module):
                 rows = mask.nonzero(as_tuple=False).view(-1)
                 ids = rows if global_node_id is None else global_node_id[rows]
                 local_index = ids - self.type_offsets[node_type_id]
-                encoded = self.identity_embeddings[node_type_id](local_index).to(x.dtype)
+                embedded = self.identity_embeddings[node_type_id](local_index).to(x.dtype)
+                if self.featureless_init == "hybrid_d3":  # v4-lean D
+                    if structural is None:
+                        raise ValueError("featureless_init hybrid_d3 needs the structural features.")
+                    if self.emb_dropout > 0.0:  # skipped at 0 (no RNG drawn)
+                        embedded = F.dropout(embedded, self.emb_dropout, training=self.training)
+                    encoded = self.encoders[node_type_id](structural[mask]).to(x.dtype) + embedded
+                else:
+                    encoded = embedded
             encoded = encoded + self.type_embeddings.weight[node_type_id]
+            if self.label_encoder is not None and label_full is not None:  # v4-lean B
+                encoded = encoded + self.label_encoder(label_full[mask]).to(x.dtype)
             hidden[mask] = self.activation(encoded)
         return self.dropout(hidden)

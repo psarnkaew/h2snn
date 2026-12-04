@@ -45,13 +45,27 @@ def build_logger(cfg: TrainConfig) -> ExperimentLogger:
 
 def build_parameter_groups(model: H2SNN, cfg: TrainConfig) -> list[dict[str, object]]:
     """Two groups: the scalars `theta_tau` and the bias b of g (`model.scalar_parameters()`; lr scaled
-    by `optim.scalar_lr_scale`, no weight decay) and every other parameter."""
+    by `optim.scalar_lr_scale`, no weight decay) and every other parameter. v4-lean adds, only when its key
+    is set: the readout weights `alpha_low`, `alpha_high` (`multiscale_readout`; base lr, no weight decay)
+    and the per-node embedding rows (`emb_weight_decay`; base lr, that weight decay)."""
     scalars = list(model.scalar_parameters())
-    scalar_ids = {id(parameter) for parameter in scalars}
-    others = [p for p in model.parameters() if id(p) not in scalar_ids]
+    extra: list[dict[str, object]] = []
+    taken = {id(parameter) for parameter in scalars}
+    alphas = list(model.alpha_parameters())
+    if alphas:
+        extra.append({"params": alphas, "lr": cfg.optim.lr, "weight_decay": 0.0})
+        taken.update(id(parameter) for parameter in alphas)
+    if cfg.model.emb_weight_decay is not None:
+        rows = list(model.embedding_row_parameters())
+        if rows:
+            extra.append({"params": rows, "lr": cfg.optim.lr,
+                          "weight_decay": cfg.model.emb_weight_decay})
+            taken.update(id(parameter) for parameter in rows)
+    others = [p for p in model.parameters() if id(p) not in taken]
     return [
         {"params": others, "lr": cfg.optim.lr, "weight_decay": cfg.optim.weight_decay},
         {"params": scalars, "lr": cfg.optim.lr * cfg.optim.scalar_lr_scale, "weight_decay": 0.0},
+        *extra,
     ]
 
 

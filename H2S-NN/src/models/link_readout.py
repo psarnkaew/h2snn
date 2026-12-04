@@ -30,23 +30,40 @@ class LinkPredictionReadout(nn.Module):
         decoder_type: str,
         num_relations: int = 1,
         input_dim: int | None = None,
+        shared_head: bool = False,
     ) -> None:
         """`input_dim` is the representation width the model passes: `d` for `x*` (spec 1.25 Z3),
         `2d` for `[x*, h0]` under `ablation.ego_head`, `d` under the `h0_only_readout` ablation
         (`None` means `2d`; the model always passes it). (The former `hidden_dim` and `dropout` belonged
-        to the removed concat+MLP decoder; removed by the legacy-removal card, LR-3.)"""
+        to the removed concat+MLP decoder; removed by the legacy-removal card, LR-3.)
+
+        `shared_head` (v4-lean A, `model.lp_shared_head`): the head of every baseline (`SharedLinkHead`, HGB
+        `GNN.py`): the decoder scores the encoder output directly (no `Linear + GELU` endpoint projection,
+        which would put the endpoints in the positive orthant), and DistMult starts at
+        `xavier_normal_(gain=1.414)` instead of the identity. Needs `input_dim == d`."""
         super().__init__()
         self.decoder_type = decoder_type
-        self.endpoint_projection = nn.Sequential(
-            nn.Linear(2 * d if input_dim is None else input_dim, d),
-            nn.GELU(),
-        )
+        self.shared_head = shared_head
+        if shared_head:
+            if input_dim is not None and input_dim != d:
+                raise ValueError(f"lp_shared_head needs input_dim == d ({d}), got {input_dim}.")
+            self.endpoint_projection = nn.Identity()
+        else:
+            self.endpoint_projection = nn.Sequential(
+                nn.Linear(2 * d if input_dim is None else input_dim, d),
+                nn.GELU(),
+            )
         if decoder_type == "dot":
             pass
         elif decoder_type == "distmult":
-            self.relation_matrices = nn.Parameter(
-                torch.eye(d).unsqueeze(0).repeat(num_relations, 1, 1)
-            )
+            if shared_head:
+                matrices = torch.empty(num_relations, d, d)
+                nn.init.xavier_normal_(matrices, gain=1.414)  # HGB GNN.py:14, as src/baselines/heads.py
+                self.relation_matrices = nn.Parameter(matrices)
+            else:
+                self.relation_matrices = nn.Parameter(
+                    torch.eye(d).unsqueeze(0).repeat(num_relations, 1, 1)
+                )
         else:
             raise ValueError(f"Unsupported decoder_type '{decoder_type}'.")
 

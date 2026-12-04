@@ -25,6 +25,36 @@ from src.utils.misc import (
 )
 
 
+def label_rows(target_y: torch.Tensor, num_classes: int, is_multilabel: bool) -> torch.Tensor:
+    """v4-lean B: the label of every target node as a `[N_target, num_classes]` float row (one-hot, or the
+    multi-hot of a multi-label dataset)."""
+    if is_multilabel:
+        return target_y.float()
+    return nn.functional.one_hot(target_y.long(), num_classes).float()
+
+
+def label_input_rows(rows: torch.Tensor, visible: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    """v4-lean B: `rows` where `visible` (`[N_target]` bool) is set, exact zeros elsewhere, times `scale`
+    (the training draw scales by 1 / (1 - label_mask_rate), inverted-dropout style; evaluation by 1)."""
+    out = rows * visible.unsqueeze(1).to(rows.dtype)
+    return out if scale == 1.0 else out * scale
+
+
+def draw_label_mask(train_mask: torch.Tensor, rate: float, generator: torch.Generator
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
+    """v4-lean B: `(masked, visible)` split of the training nodes: each is masked with probability `rate`
+    (at least one is), the others stay visible. Both are `[N_target]` bool, disjoint, union = `train_mask`.
+    The loss is taken on `masked`; `visible` labels are the input."""
+    draw = torch.rand(train_mask.shape, generator=generator, device=train_mask.device)
+    masked = train_mask & (draw < rate)
+    if not bool(masked.any()):  # guard: the loss needs a node
+        rows = train_mask.nonzero(as_tuple=True)[0]
+        pick = rows[torch.randint(rows.numel(), (1,), generator=generator, device=rows.device)]
+        masked = torch.zeros_like(train_mask)
+        masked[pick] = True
+    return masked, train_mask & ~masked
+
+
 class Trainer:
     def __init__(
         self,
@@ -63,6 +93,10 @@ class Trainer:
         # C6: the last w values of the checkpoint metric.
         self.checkpoint_smoothing = int(pack_setting(cfg, ("checkpoint_smoothing",)))
         self._recent_scores: deque[float] = deque(maxlen=self.checkpoint_smoothing)
+        # v4-lean B (`model.use_label_reuse`, off by default; then this trainer is that of fe25277).
+        self.label_reuse = bool(getattr(cfg.model, "use_label_reuse", False))
+        self.label_mask_rate = float(getattr(cfg.model, "label_mask_rate", 0.5))
+        self._label_rows: torch.Tensor | None = None
 
     def _draw_proposal(self, data: PreparedH2SData):
         """The adaptive proposal for the next training draw, or None (q = p). Main thread only:
@@ -143,6 +177,13 @@ class Trainer:
     ) -> None:
         self.model.to(self.device)
         prepared_data = data.to(self.device)
+        if self.label_reuse:  # v4-lean B: evaluation sees every training label, val / test rows are zero
+            if data.global_node_id is not None or data.scope_index is not None:
+                raise ValueError("model.use_label_reuse (v4-lean B) is full-batch only.")
+            self._label_rows = label_rows(prepared_data.target_y, prepared_data.num_classes,
+                                          prepared_data.is_multilabel)
+            prepared_data = replace(prepared_data, label_input=label_input_rows(
+                self._label_rows, prepared_data.target_train_mask))
         if getattr(data, "fact_layer", None) is not None:
             self.logger.info("fact layer: %s", data.fact_layer.summary())
         if self.eval_draws > 1:  # card 23 C4
@@ -265,8 +306,15 @@ class Trainer:
     def _train_epoch(self, data: PreparedH2SData, epoch: int) -> dict[str, float]:
         self.model.train()
         self.optimizer.zero_grad()
+        loss_mask = data.target_train_mask
+        if self.label_reuse:  # v4-lean B: mask a share of the training nodes, loss on those only
+            generator = torch.Generator(device=loss_mask.device)
+            generator.manual_seed(int(self.cfg.seed) * EVAL_DRAW_SEED_STRIDE + int(epoch))
+            loss_mask, visible = draw_label_mask(data.target_train_mask, self.label_mask_rate, generator)
+            data = replace(data, label_input=label_input_rows(
+                self._label_rows, visible, 1.0 / (1.0 - self.label_mask_rate)))
         output = self.model(data, epoch=epoch)
-        loss, metrics = self._compute_metrics(output, data, data.target_train_mask, epoch)
+        loss, metrics = self._compute_metrics(output, data, loss_mask, epoch)
         check_finite_loss(loss, epoch)  # spec v1.16 K5: a non-finite loss fails the run
         loss.backward()
         if self.cfg.optim.grad_clip > 0:  # spec v1.15 §6: no clipping by default
