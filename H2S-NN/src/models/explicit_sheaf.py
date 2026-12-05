@@ -1,7 +1,8 @@
 """Win-plan v5 (Step 3): explicit multi-layer anchored path-sheaf encoder (`model.propagation:
 explicit_anchored`). L layers of
 
-    X^{t+1} = LN_t((1 - alpha) X^t + alpha H0 - eta_t Dropout(GELU(Delta_hat_t (X^t W_t)))),   Z = sum_t beta_t X^t,
+    X^{t+1} = GELU(LN_t((1 - alpha) X^t + alpha H0 - eta_t Dropout(Delta_hat_t (X^t W_t)))),   Z = sum_t beta_t X^t,
+(step 3-fix: GELU outside the residual; the maps of layer t are a function of X^t; maps start at tanh(2) = 0.964, W_t = I)
 
 with Delta_hat_t = D_t^{-1/2} (Delta_edge_t + gamma_t L_path_t) D_t^{-1/2} built from learned *non-orthogonal*
 node -> fact restriction maps and bounded WISP face weights (`w_f = sigmoid(g) m_f`). No solve (no PCG, no
@@ -68,7 +69,10 @@ class ExplicitLayer(nn.Module):
         out = 2 * d if self.ds == 1 else 8 * self.k          # two blocks per fact: [K, ds, ds] each
         self.edge_mlp = nn.Sequential(nn.Linear(2 * d + d_r, hidden), nn.GELU(), nn.Dropout(dropout),
                                       nn.Linear(hidden, out))
+        nn.init.zeros_(self.edge_mlp[-1].weight)                # step 3-fix: raw = 0 at init, so every map
+        nn.init.zeros_(self.edge_mlp[-1].bias)                  # starts at tanh(2) = 0.964 (diag) / 0.964 I (general2)
         self.weight = nn.Linear(d, d, bias=False)               # W_t
+        nn.init.eye_(self.weight.weight)                        # step 3-fix: W_t = I at init
         self.norm = nn.LayerNorm(d)                             # LN_t
         self.dropout = nn.Dropout(dropout)
         self.theta_eta = nn.Parameter(torch.zeros(()))          # eta = sigmoid(0) = 0.5
@@ -77,18 +81,24 @@ class ExplicitLayer(nn.Module):
     # ---- restriction maps -------------------------------------------------------------------------
     def maps(self, h0: torch.Tensor, edge_index: torch.Tensor, rel: torch.Tensor,
              self_inverse: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """`F_src, F_tgt` of every fact, `[E, K, ds, ds]` in [-1, 1]. For a self-inverse relation the
-        target map is the source map of the swapped fact, `F_v(u, v) = F_u(v, u)`."""
+        """`F_src, F_tgt` of every fact, `[E, K, ds, ds]` in [-1, 1], `tanh(2 I + MLP)` (0.964 I at init).
+        For a self-inverse relation the target map is the source map of the swapped fact,
+        `F_v(u, v) = F_u(v, u)`. `h0` here is the layer's input state `X^(t)`."""
         u, v = edge_index[0], edge_index[1]
-        both = torch.tanh(self.edge_mlp(torch.cat([h0[u], h0[v], rel], dim=-1)))
+        shape = (-1, self.k, self.ds, self.ds)
+        eye = torch.eye(self.ds, dtype=h0.dtype, device=h0.device)  # identity centring: tanh(2 I + raw)
+
+        def blocks(raw: torch.Tensor) -> torch.Tensor:
+            return torch.tanh(2.0 * eye + raw.reshape(shape))
+
+        both = self.edge_mlp(torch.cat([h0[u], h0[v], rel], dim=-1))
         half = both.size(-1) // 2
-        f_src, f_tgt = both[:, :half], both[:, half:]
+        f_src, f_tgt = blocks(both[:, :half]), blocks(both[:, half:])
         if bool(self_inverse.any()):
             idx = self_inverse.nonzero(as_tuple=True)[0]
-            swapped = torch.tanh(self.edge_mlp(torch.cat([h0[v[idx]], h0[u[idx]], rel[idx]], dim=-1)))
-            f_tgt = f_tgt.index_copy(0, idx, swapped[:, :half])
-        shape = (-1, self.k, self.ds, self.ds)
-        return f_src.reshape(shape), f_tgt.reshape(shape)
+            swapped = self.edge_mlp(torch.cat([h0[v[idx]], h0[u[idx]], rel[idx]], dim=-1))
+            f_tgt = f_tgt.index_copy(0, idx, blocks(swapped[:, :half]))
+        return f_src, f_tgt
 
 
 class ExplicitPathSheafEncoder(nn.Module):
@@ -109,7 +119,8 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.layers = nn.ModuleList([ExplicitLayer(d, d_r, map_type, dropout) for _ in range(layers)])
         self.theta_alpha = nn.Parameter(torch.tensor(math.log(alpha_init / (1.0 - alpha_init))))
         self.layer_logits = nn.Parameter(torch.zeros(layers + 1))   # beta = softmax -> uniform
-        self.last_scalars: dict[str, float] = {}
+        self.record_activity = False                            # analysis hook (not used in training)
+        self.last_activity: list[float] = []
 
     def scalar_parameters(self) -> list[nn.Parameter]:
         scalars = [self.theta_alpha, self.layer_logits]
@@ -128,8 +139,11 @@ class ExplicitPathSheafEncoder(nn.Module):
     # ---- one layer's operator ---------------------------------------------------------------------
     def _operator(self, layer: ExplicitLayer, h0, edge_index, rel, self_inverse, groups, weights,
                   num_nodes):
-        """`(F_src, F_tgt, path terms, D^{-1/2})` of one layer; everything depends on `h0` only."""
+        """`(F_src, F_tgt, path terms, D^{-1/2})` of one layer; the maps depend on the layer input `X^(t)` (`h0` here is that input), the face weights on the encoder's h0."""
         f_src, f_tgt = layer.maps(h0, edge_index, rel, self_inverse)
+        if self.record_activity:  # read-only: mean |F - I| over facts, channels and both sides
+            eye = torch.eye(layer.ds, dtype=h0.dtype, device=h0.device)
+            self.last_activity.append(float(((f_src - eye).abs().mean() + (f_tgt - eye).abs().mean()) / 2))
         u, v = edge_index[0], edge_index[1]
         k, ds = layer.k, layer.ds
         degree = h0.new_zeros((num_nodes, k, ds, ds))
@@ -183,14 +197,13 @@ class ExplicitPathSheafEncoder(nn.Module):
         return self._apply_inv_sqrt(inv_sqrt, out)
 
     def _layer(self, index: int, x: torch.Tensor, h0, edge_index, rel, self_inverse, groups, weights,
-               num_nodes: int, alpha: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+               num_nodes: int, alpha: torch.Tensor) -> torch.Tensor:
         layer = self.layers[index]
-        op = self._operator(layer, anchor, edge_index, rel, self_inverse, groups, weights, num_nodes)
+        op = self._operator(layer, x, edge_index, rel, self_inverse, groups, weights, num_nodes)  # maps from X^(t)
         xw = layer.weight(x).reshape(num_nodes, layer.k, layer.ds)
-        delta = self._delta_hat(op, edge_index, xw, num_nodes).reshape(num_nodes, self.d)
-        delta = layer.dropout(nn.functional.gelu(delta))
+        delta = layer.dropout(self._delta_hat(op, edge_index, xw, num_nodes).reshape(num_nodes, self.d))
         eta = torch.sigmoid(layer.theta_eta)
-        return layer.norm((1.0 - alpha) * x + alpha * h0 - eta * delta)
+        return nn.functional.gelu(layer.norm((1.0 - alpha) * x + alpha * h0 - eta * delta))  # GELU outside
 
     def forward(self, h0: torch.Tensor, edge_index: torch.Tensor, rel: torch.Tensor,
                 self_inverse: torch.Tensor, groups, weights, num_nodes: int) -> torch.Tensor:
@@ -199,7 +212,7 @@ class ExplicitPathSheafEncoder(nn.Module):
         x = h0
         for index in range(self.num_layers):
             args = (index, x, h0, edge_index, rel, self_inverse, tuple(groups), tuple(weights),
-                    num_nodes, alpha, h0)
+                    num_nodes, alpha)
             if self.checkpointing and torch.is_grad_enabled():
                 x = checkpoint(self._layer, *args, use_reentrant=False)
             else:
