@@ -46,11 +46,15 @@ class TypeSpecificNodeEncoder(nn.Module):
         structural_dim: int = 0,
         emb_dropout: float = 0.0,
         label_dim: int = 0,
+        label_dropout: float = 0.0,
     ) -> None:
         super().__init__()
-        if featureless_init not in ("embedding", "hybrid_d3"):
-            raise ValueError(f"featureless_init must be 'embedding' or 'hybrid_d3', got "
+        if featureless_init not in ("embedding", "hybrid_d3", "type_only"):
+            raise ValueError(f"featureless_init must be 'embedding', 'hybrid_d3' or 'type_only', got "
                              f"{featureless_init!r}.")
+        if not 0.0 <= float(label_dropout) < 1.0:
+            raise ValueError(f"label_dropout must be in [0, 1), got {label_dropout}.")
+        self.label_dropout = float(label_dropout)
         if featureless_init == "hybrid_d3" and structural_dim < 1:
             raise ValueError("featureless_init hybrid_d3 needs structural_dim >= 1.")
         if not 0.0 <= float(emb_dropout) < 1.0:
@@ -103,7 +107,7 @@ class TypeSpecificNodeEncoder(nn.Module):
                 # maps on the same scale. Without it a free embedding could drift away
                 # from the normalised featured types during training.
                 self.identity_embeddings.append(
-                    nn.Sequential(
+                    nn.Identity() if featureless_init == "type_only" else nn.Sequential(
                         nn.Embedding(num_nodes, hidden_dim),
                         nn.LayerNorm(hidden_dim),
                     )
@@ -148,10 +152,15 @@ class TypeSpecificNodeEncoder(nn.Module):
                 # (see stack_node_features), so subtracting the block start gives the
                 # embedding row for each node.
                 rows = mask.nonzero(as_tuple=False).view(-1)
-                ids = rows if global_node_id is None else global_node_id[rows]
-                local_index = ids - self.type_offsets[node_type_id]
-                embedded = self.identity_embeddings[node_type_id](local_index).to(x.dtype)
-                if self.featureless_init == "hybrid_d3":  # v4-lean D
+                if self.featureless_init == "type_only":  # v4-lean D: the type vector alone
+                    embedded = torch.zeros((rows.numel(), hidden.size(1)), device=x.device, dtype=x.dtype)
+                else:
+                    ids = rows if global_node_id is None else global_node_id[rows]
+                    local_index = ids - self.type_offsets[node_type_id]
+                    embedded = self.identity_embeddings[node_type_id](local_index).to(x.dtype)
+                if self.featureless_init == "type_only":
+                    encoded = embedded
+                elif self.featureless_init == "hybrid_d3":  # v4-lean D
                     if structural is None:
                         raise ValueError("featureless_init hybrid_d3 needs the structural features.")
                     if self.emb_dropout > 0.0:  # skipped at 0 (no RNG drawn)
@@ -160,7 +169,11 @@ class TypeSpecificNodeEncoder(nn.Module):
                 else:
                     encoded = embedded
             encoded = encoded + self.type_embeddings.weight[node_type_id]
-            if self.label_encoder is not None and label_full is not None:  # v4-lean B
-                encoded = encoded + self.label_encoder(label_full[mask]).to(x.dtype)
             hidden[mask] = self.activation(encoded)
-        return self.dropout(hidden)
+        hidden = self.dropout(hidden)
+        if self.label_encoder is not None and label_full is not None:  # v4-lean B, after `encoder_dropout`
+            label_signal = self.label_encoder(label_full).to(x.dtype)
+            if self.label_dropout > 0.0:  # skipped at 0 (no RNG drawn)
+                label_signal = F.dropout(label_signal, self.label_dropout, training=self.training)
+            hidden = hidden + label_signal
+        return hidden

@@ -441,10 +441,11 @@ class H2SNN(nn.Module):
         self.label_reuse = (model_config.use_label_reuse
                             and config.data.task_type == "node_classification")
         self._structural_cache: tuple[tuple, torch.Tensor] | None = None
-        if self.label_reuse and dims.in_channels == 0 and not self.hybrid:
+        plain_embedding = model_config.featureless_init == "embedding"
+        if self.label_reuse and dims.in_channels == 0 and plain_embedding:
             raise ValueError("model.use_label_reuse needs a node encoder: a graph without any node "
-                             "features takes it with model.featureless_init: hybrid_d3.")
-        if dims.in_channels == 0 and not self.hybrid:
+                             "features takes it with model.featureless_init: hybrid_d3 or type_only.")
+        if dims.in_channels == 0 and plain_embedding:
             if dims.num_nodes is None:
                 raise ValueError("ModelDims.num_nodes is required when in_channels == 0.")
             self.identity_embedding = nn.Embedding(dims.num_nodes, d)
@@ -462,6 +463,7 @@ class H2SNN(nn.Module):
                 structural_dim=(structural_dim(dims.num_relations, dims.num_node_types)
                                 if self.hybrid else 0),
                 emb_dropout=model_config.emb_dropout,
+                label_dropout=model_config.label_dropout,
                 label_dim=dims.num_classes if self.label_reuse else 0,
             )
         self.relation_embedding = nn.Embedding(dims.num_relations, model_config.d_r)

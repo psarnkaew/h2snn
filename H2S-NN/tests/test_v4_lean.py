@@ -16,7 +16,7 @@ import torch
 from tests.partMB_fixtures import restore_real_data, unreachable_real_data
 
 GOLDEN_SCRIPT = Path(__file__).resolve().parents[2] / "docs" / "legacy_evidence" / "v3b_golden.py"
-LEAN_KEYS = ("lp_shared_head", "use_label_reuse", "label_mask_rate", "multiscale_readout",
+LEAN_KEYS = ("lp_shared_head", "use_label_reuse", "label_mask_rate", "label_dropout", "multiscale_readout",
              "featureless_init", "emb_dropout", "emb_weight_decay")
 
 
@@ -69,7 +69,7 @@ class T1OffIdentityTests(unittest.TestCase):
         payload = without_default_pack_keys(dataclass_to_dict(cfg))
         self.assertFalse(any(key in payload["model"] for key in LEAN_KEYS), payload["model"])
         # the keys spelled out at their off values give the same model and the same fingerprint payload
-        off = {"lp_shared_head": False, "use_label_reuse": False, "label_mask_rate": 0.5,
+        off = {"lp_shared_head": False, "use_label_reuse": False, "label_mask_rate": 0.5, "label_dropout": 0.2,
                "multiscale_readout": False, "featureless_init": "embedding", "emb_dropout": 0.0,
                "emb_weight_decay": None}
         cfg2, data2, model2 = _nc(model=off)
@@ -197,6 +197,27 @@ class T3LabelReuseTests(unittest.TestCase):
         filled = replace(data, label_input=rows)
         self.assertTrue(torch.equal(_eval_logits(model, filled), without))  # zero weights: still none
 
+    def test_label_signal_is_added_after_encoder_dropout(self) -> None:
+        # Step 2C: with encoder_dropout 0.99 the label input still reaches the output (it is added after the dropout).
+        _, data, model = _nc(model={"use_label_reuse": True, "encoder_dropout": 0.99, "label_dropout": 0.0})
+        encoder = model.node_encoder
+        torch.nn.init.normal_(encoder.label_encoder.weight)
+        x = torch.zeros_like(data.x)
+        labels = torch.zeros(x.size(0), data.num_classes)
+        labels[:5, 0] = 1.0
+        encoder.train()
+        torch.manual_seed(7)
+        with_labels = encoder(x, data.node_type, label_full=labels)
+        torch.manual_seed(7)
+        without = encoder(x, data.node_type)
+        gap = (with_labels - without).abs().sum(dim=1)
+        self.assertTrue(bool((gap[:5] > 0).all()))
+        self.assertTrue(bool((gap[5:] == 0).all()))
+        # the label dropout itself acts in training only
+        encoder.label_dropout = 0.5
+        encoder.eval()
+        self.assertTrue(torch.equal(encoder(x, data.node_type, label_full=labels), encoder(x, data.node_type, label_full=labels)))
+
     def test_training_runs_and_learns_the_label_projection(self) -> None:
         from tests.test_card23 import _build, _raw, _trainer
 
@@ -316,6 +337,22 @@ class T4HybridTests(unittest.TestCase):
         relation = data.edge_type[:1].expand(held.size(1))
         leaked = feats(torch.cat([data.edge_index, held], dim=1), torch.cat([data.edge_type, relation]))
         self.assertFalse(torch.equal(used, leaked))  # adding the held-out edges would change the features
+
+
+class T4bTypeOnlyTests(unittest.TestCase):
+    def test_featureless_type_reads_its_type_vector_only(self) -> None:
+        # Step 2C: featureless_init "type_only": no per-node embedding; the featureless type reads GELU(q_t)
+        _, data, model = _nc(model={"featureless_init": "type_only"})
+        term = 3  # the featureless type of the fixture
+        self.assertTrue(isinstance(model.node_encoder.identity_embeddings[term], torch.nn.Identity))
+        self.assertEqual(len(model.embedding_row_parameters()), 0)
+        model.eval()
+        with torch.no_grad():
+            h0 = model.encode_nodes(data.x, data.node_type)
+        rows = data.node_type == term
+        expected = torch.nn.functional.gelu(model.node_encoder.type_embeddings.weight[term])
+        self.assertTrue(torch.allclose(h0[rows], expected.expand_as(h0[rows])))
+        self.assertTrue(bool(torch.isfinite(_eval_logits(model, data)).all()))
 
 
 class T5MultiscaleTests(unittest.TestCase):

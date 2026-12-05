@@ -1446,9 +1446,13 @@ class ModelConfig:
     # of the training nodes is masked each epoch (loss on them only), the others feed their label to h0.
     use_label_reuse: bool = False
     label_mask_rate: float = 0.5
+    # B: dropout of the label input, added after `encoder_dropout` (the label signal is not dropped by it);
+    # ignored when `use_label_reuse` is False.
+    label_dropout: float = 0.2
     # C: True = the head reads alpha_low * x* + alpha_high * (h0 - x*) / tau (alpha init 1 / 0).
     multiscale_readout: bool = False
-    # D: "hybrid_d3" = a featureless type reads LN(Linear(D3 structural features)) + dropout(LN(Emb_t)).
+    # D: "hybrid_d3" = a featureless type reads LN(Linear(D3 structural features)) + dropout(LN(Emb_t));
+    # "type_only" = a featureless type reads its type vector only (no per-node embedding).
     featureless_init: str = "embedding"
     emb_dropout: float = 0.0
     # D: weight decay of the per-node embedding rows only (own optimizer group); None = the base group.
@@ -1471,6 +1475,9 @@ class ModelConfig:
                 or self.featureless_init not in V4_LEAN_FEATURELESS_INITS):
             raise ValueError(f"model.featureless_init must be one of {V4_LEAN_FEATURELESS_INITS}, "
                              f"got {self.featureless_init!r}.")
+        ldrop = self.label_dropout
+        if isinstance(ldrop, bool) or not isinstance(ldrop, (int, float)) or not 0.0 <= ldrop < 1.0:
+            raise ValueError(f"model.label_dropout must be in [0, 1), got {ldrop!r}.")
         drop = self.emb_dropout
         if isinstance(drop, bool) or not isinstance(drop, (int, float)) or not 0.0 <= drop < 1.0:
             raise ValueError(f"model.emb_dropout must be in [0, 1), got {drop!r}.")
@@ -1578,6 +1585,7 @@ class ModelConfig:
             lp_shared_head=raw.get("lp_shared_head", False),
             use_label_reuse=raw.get("use_label_reuse", False),
             label_mask_rate=raw.get("label_mask_rate", 0.5),
+            label_dropout=raw.get("label_dropout", 0.2),
             multiscale_readout=raw.get("multiscale_readout", False),
             featureless_init=raw.get("featureless_init", "embedding"),
             emb_dropout=raw.get("emb_dropout", 0.0),
@@ -1786,9 +1794,9 @@ class TrainConfig:
             raise ValueError("model.use_label_reuse (v4-lean B) refuses data.training_mode: minibatch.")
         if model.featureless_init != "embedding":
             if task == "graph_classification":
-                raise ValueError("model.featureless_init: hybrid_d3 (v4-lean D) refuses graph classification.")
+                raise ValueError("model.featureless_init (v4-lean D) refuses graph classification.")
             if minibatch:
-                raise ValueError("model.featureless_init: hybrid_d3 (v4-lean D) refuses "
+                raise ValueError("model.featureless_init (v4-lean D) refuses "
                                  "data.training_mode: minibatch.")
         if model.lp_shared_head and (self.ablation.ego_head or self.model.arm == "instance_features"):
             raise ValueError("model.lp_shared_head (v4-lean A) refuses ablation.ego_head and "
@@ -1878,12 +1886,13 @@ V4_LEAN_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "lp_shared_head"), False),
     (("model", "use_label_reuse"), False),
     (("model", "label_mask_rate"), 0.5),
+    (("model", "label_dropout"), 0.2),
     (("model", "multiscale_readout"), False),
     (("model", "featureless_init"), "embedding"),
     (("model", "emb_dropout"), 0.0),
     (("model", "emb_weight_decay"), None),
 )
-V4_LEAN_FEATURELESS_INITS: tuple[str, ...] = ("embedding", "hybrid_d3")
+V4_LEAN_FEATURELESS_INITS: tuple[str, ...] = ("embedding", "hybrid_d3", "type_only")
 
 
 def pack_setting(cfg: Any, path: tuple[str, ...]) -> Any:
