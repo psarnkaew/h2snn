@@ -101,7 +101,7 @@ def failure_details(exc: BaseException) -> dict[str, Any] | None:
                 "epoch": getattr(exc, "epoch", None)}
     from src.baselines.epoch_limit import EpochTimeLimitError
 
-    if isinstance(exc, EpochTimeLimitError):  # author 2026-12-04: one epoch took over 1 h
+    if isinstance(exc, EpochTimeLimitError):  # author 2026-12-04: one epoch took over the limit (45 min)
         return {"condition": exc.condition, "value": exc.value, "limit": exc.limit, "epoch": exc.epoch}
     return None
 
@@ -782,7 +782,7 @@ def run_unit_sweep(
     if not trial_records:
         entries = final_state.get("failures", [])
         if all_attempts_cut(entries):
-            # Author 2026-12-04: every trial was cut at the 1 h epoch limit: the cell is OOT (out of time)
+            # Author 2026-12-04: every trial was cut at the epoch limit (45 min): the cell is OOT (out of time)
             final_state["line_status"] = OOT
             save_tuning_state(state_path, final_state)
             raise RuntimeError(f"{OOT}: all {len(entries)} attempts of {state_path} were cut at the epoch time limit")

@@ -1,6 +1,6 @@
-"""Per-epoch time limit of a tuning trial (author, 2026-12-04).
+"""Per-epoch time limit of a tuning trial (author, 2026-12-04; 1 h, lowered to 45 min on 2026-12-05).
 
-A trial whose epoch takes longer than `EPOCH_TIME_LIMIT_S` (1 h) is cut at once and the sweep starts a new trial.
+A trial whose epoch takes longer than `EPOCH_TIME_LIMIT_S` (45 min) is cut at once and the sweep starts a new trial.
 A cell whose every trial is cut is reported as OOT (out of time) by the status tooling; no trial of it has a score.
 
 An epoch is measured from one report to the next (training steps plus the evaluation of that epoch), divided by the
@@ -31,8 +31,8 @@ import threading
 import time
 from typing import Any
 
-#: Author, 2026-12-04: "if one epoch takes more than 1 h, cut the trial and start a new one".
-EPOCH_TIME_LIMIT_S = 3600.0
+#: Author, 2026-12-04: "if one epoch takes more than 1 h, cut the trial and start a new one"; 2026-12-05: 45 min.
+EPOCH_TIME_LIMIT_S = 2700.0
 
 CONDITION = "epoch_time_limit"
 

@@ -276,7 +276,7 @@ def fit_cell(
     from src.baselines.progress import StoppedEpoch
 
     stopped = StoppedEpoch(report)  # card 16 part 2: the epoch the run stopped at goes on the record
-    # Author 2026-12-04: a tuned trial or final seed whose epoch takes over 1 h is cut (a failed trial,
+    # Author 2026-12-04: a tuned trial or final seed whose epoch takes over 45 min is cut (a failed trial,
     # condition `epoch_time_limit`); published-parameter runs are not trials and are not cut.
     watch = None if source == "published" else EpochWatchdog(
         stopped, epochs_per_report=default_eval_period(cell.dataset) if cell.task == NODE_CLASSIFICATION else 1)
