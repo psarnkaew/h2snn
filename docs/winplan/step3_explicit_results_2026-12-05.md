@@ -38,7 +38,7 @@ Best own baselines (rerun, from the order): ACM 93.13, DBLP 94.87, IMDB 67.56, I
 Cells with all 5 seeds: `Exp_diag` on DBLP, IMDB, IMDB M-A. ACM `Exp_diag` has seeds 2,3,4 (0,1 requeued); ACM `Exp_gen2` has seeds 0,1,2 (3,4 running). `Exp_gen2` on DBLP, IMDB, IMDB M-A has not started.
 
 | cell | arm | n | seeds done | val mean ± std | test mean ± std (not used for selection) | per-seed val | per-seed test | best epochs | last epoch run | runtime s (per seed) | peak VRAM GiB (per seed) |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|---|---|---|---|---|---|---|---|---|---|---|---|
 | acm | v3b T-control (val-selected finals) | 5 | 0-4 | 95.34 ± 0.75 | 93.10 ± 0.65 | 96.07 94.84 95.38 94.36 96.06 | 92.62 93.40 93.44 92.23 93.82 | 39 41 31 24 49 | n/a | n/a | n/a |
 | acm | Exp_diag | 3 | 2,3,4 | 91.43 ± 0.96 | 87.42 ± 0.47 | 92.25 91.67 90.38 | 87.25 87.95 87.07 | 27 66 24 | 67 106 64 | 402 587 302 | 3.28 3.28 3.28 |
 | acm | Exp_gen2 | 3 | 0,1,2 | 91.52 ± 0.57 | 87.18 ± 1.33 | 91.84 91.85 90.87 | 87.37 88.40 85.76 | 32 60 24 | 72 100 64 | 885 1198 789 | 3.42 3.42 3.42 |
