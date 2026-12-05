@@ -94,8 +94,8 @@ class Trainer:
         self.checkpoint_smoothing = int(pack_setting(cfg, ("checkpoint_smoothing",)))
         self._recent_scores: deque[float] = deque(maxlen=self.checkpoint_smoothing)
         # v4-lean B (`model.use_label_reuse`, off by default; then this trainer is that of fe25277).
-        self.label_reuse = bool(getattr(cfg.model, "use_label_reuse", False))
-        self.label_mask_rate = float(getattr(cfg.model, "label_mask_rate", 0.5))
+        self.label_reuse = bool(getattr(getattr(cfg, "model", None), "use_label_reuse", False))
+        self.label_mask_rate = float(getattr(getattr(cfg, "model", None), "label_mask_rate", 0.5))
         self._label_rows: torch.Tensor | None = None
 
     def _draw_proposal(self, data: PreparedH2SData):

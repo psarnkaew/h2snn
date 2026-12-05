@@ -150,6 +150,7 @@ class T3LabelReuseTests(unittest.TestCase):
         self.assertTrue(torch.equal(eval_input[train], rows[train]))
         self.assertTrue(bool((eval_input[~train] == 0).all()))
         # guard: at least one masked node even at a tiny rate
+        from src.trainers.trainer import draw_label_mask
         generator = torch.Generator().manual_seed(2)
         tiny, _ = draw_label_mask(train, 1e-9, generator)
         self.assertEqual(int(tiny.sum()), 1)
