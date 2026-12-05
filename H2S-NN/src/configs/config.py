@@ -143,7 +143,8 @@ FEATURE_NORMALIZATIONS: tuple[str, ...] = ("none", "row")
 # v3-B (spec v1.11 R13, §6; card Part L): "anchored" = one anchored quadratic solve
 # `(P^T P + tau L_hat) Y* = P^T h0` on the three-level sheaf energy (PCG, implicit backward). The v2
 # `chebyshev` propagation was removed by the legacy-removal card. Never tuned.
-PROPAGATIONS: tuple[str, ...] = ("anchored",)
+PROPAGATIONS: tuple[str, ...] = ("anchored", "explicit_anchored")
+EXPLICIT_MAP_TYPES: tuple[str, ...] = ("diag", "general2")
 # Spec v1.15 §6 GC (J6): pooling before the one Linear layer of the graph readout; tuned (M10).
 GRAPH_POOLINGS: tuple[str, ...] = ("mean", "max", "add", "attention")
 # v3-B arms (spec §6): every arm is a configuration of the one model under `propagation: anchored`
@@ -1457,6 +1458,12 @@ class ModelConfig:
     emb_dropout: float = 0.0
     # D: weight decay of the per-node embedding rows only (own optimizer group); None = the base group.
     emb_weight_decay: float | None = None
+    # Win-plan v5 (Step 3), read only under `propagation: explicit_anchored` (`src/models/explicit_sheaf.py`);
+    # all at their defaults = the fe25277 model (stripped from fingerprints, `V4_LEAN_KEYS`).
+    explicit_map_type: str = "diag"
+    explicit_layers: int = 4
+    explicit_alpha_init: float = 0.2
+    explicit_layer_dropout: float = 0.3
 
     def v4_lean_keys_on(self) -> tuple[str, ...]:
         """The v4-lean keys set to a value other than off (names); empty = the fe25277 model."""
@@ -1489,8 +1496,28 @@ class ModelConfig:
             raise ValueError("model.emb_dropout and model.emb_weight_decay need "
                              "model.featureless_init: hybrid_d3.")
 
+    def _validate_explicit(self) -> None:
+        if self.explicit_map_type not in EXPLICIT_MAP_TYPES:
+            raise ValueError(f"model.explicit_map_type must be one of {EXPLICIT_MAP_TYPES}, "
+                             f"got {self.explicit_map_type!r}.")
+        if isinstance(self.explicit_layers, bool) or not isinstance(self.explicit_layers, int) \
+                or self.explicit_layers < 1:
+            raise ValueError(f"model.explicit_layers must be an integer >= 1, got {self.explicit_layers!r}.")
+        if not 0.0 < self.explicit_alpha_init < 1.0:
+            raise ValueError(f"model.explicit_alpha_init must be in (0, 1), got {self.explicit_alpha_init!r}.")
+        if not 0.0 <= self.explicit_layer_dropout < 1.0:
+            raise ValueError("model.explicit_layer_dropout must be in [0, 1), "
+                             f"got {self.explicit_layer_dropout!r}.")
+        if self.propagation == "explicit_anchored":
+            if self.explicit_map_type == "general2" and self.d % 2:
+                raise ValueError(f"model.explicit_map_type general2 needs an even d, got {self.d}.")
+            if self.arm not in ("full", "no_path_cells"):
+                raise ValueError("model.propagation explicit_anchored supports arm full and no_path_cells only, "
+                                 f"got {self.arm!r}.")
+
     def __post_init__(self) -> None:
         self._validate_v4_lean()
+        self._validate_explicit()
         if self.graph_pooling not in GRAPH_POOLINGS:
             raise ValueError(
                 f"model.graph_pooling must be one of {GRAPH_POOLINGS}, got {self.graph_pooling!r}.")
@@ -1572,6 +1599,10 @@ class ModelConfig:
             path_weight_init=float(raw.get("path_weight_init", 0.5)),
             path_log_weight_bound=float(raw.get("path_log_weight_bound", PATH_LOG_WEIGHT_BOUND)),
             propagation=str(raw.get("propagation", "anchored")),
+            explicit_map_type=str(raw.get("explicit_map_type", "diag")),
+            explicit_layers=raw.get("explicit_layers", 4),
+            explicit_alpha_init=float(raw.get("explicit_alpha_init", 0.2)),
+            explicit_layer_dropout=float(raw.get("explicit_layer_dropout", 0.3)),
             arm=str(raw.get("arm", "full")),
             tau_init=float(raw.get("tau_init", 1.0)),
             solver_tolerance=float(raw.get("solver_tolerance", 1e-4)),
@@ -1891,6 +1922,10 @@ V4_LEAN_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "featureless_init"), "embedding"),
     (("model", "emb_dropout"), 0.0),
     (("model", "emb_weight_decay"), None),
+    (("model", "explicit_map_type"), "diag"),
+    (("model", "explicit_layers"), 4),
+    (("model", "explicit_alpha_init"), 0.2),
+    (("model", "explicit_layer_dropout"), 0.3),
 )
 V4_LEAN_FEATURELESS_INITS: tuple[str, ...] = ("embedding", "hybrid_d3", "type_only")
 

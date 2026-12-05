@@ -53,6 +53,7 @@ from src.models.sheaf_energy import (
     SheafEnergyOperator,
     build_cell_group,
 )
+from src.models.explicit_sheaf import ExplicitPathSheafEncoder
 from src.models.node_encoder import TypeSpecificNodeEncoder
 from src.models.orthogonal import Orthogonal
 from src.models.sheaf_maps import TD1Factors, TD1NodeToEdgeSheaf, validate_map_rank
@@ -425,6 +426,8 @@ class H2SNN(nn.Module):
         self.arm = model_config.arm
         anchored = self.propagation == "anchored" and not self.h0_only
         self.anchored = anchored
+        # Win-plan v5: the explicit multi-layer encoder replaces the anchored solve (no PCG, no TD-1 maps).
+        self.explicit = self.propagation == "explicit_anchored" and not self.h0_only
         # Arm "maps = I" (spec 1.23 X-11; S2 with arm full, S0 with arm no_path_cells): every fact
         # map's orthogonal factor is I, so every transport is I; c_e, g, beta_f, tau, solver and head
         # unchanged; the frames, W_r and the skew rows of the edge MLP are not parameters.
@@ -478,7 +481,7 @@ class H2SNN(nn.Module):
         # Spec 1.25 Z1: the geometry (maps, fact weights, g) reads each endpoint's h0 only; the
         # relational context c is removed.
         # Spec 1.25 Z2: TD-1 maps, one frame per relation with rho(r) != r, rank m = map_rank.
-        self.node_to_edge = TD1NodeToEdgeSheaf(
+        self.node_to_edge = None if self.explicit else TD1NodeToEdgeSheaf(
             d=d,
             d_r=model_config.d_r,
             num_relations=dims.num_relations,
@@ -531,6 +534,13 @@ class H2SNN(nn.Module):
                 torch.tensor(math.log(model_config.path_weight_init)))
         self.last_path_stats: dict[str, float] = {}
         self.last_path_weights: tuple[torch.Tensor, ...] = ()
+        self.explicit_encoder: ExplicitPathSheafEncoder | None = None
+        if self.explicit:
+            self.explicit_encoder = ExplicitPathSheafEncoder(
+                d=d, d_r=model_config.d_r, layers=model_config.explicit_layers,
+                map_type=model_config.explicit_map_type, alpha_init=model_config.explicit_alpha_init,
+                dropout=model_config.explicit_layer_dropout, checkpointing=model_config.checkpointing)
+            self.explicit_path_dropout = nn.Dropout(model_config.explicit_layer_dropout)
 
         # Task head on the node representation x* (spec 1.25 Z3; h0 under h0_only_readout; [x*, h0]
         # under the arm ego_head, the 1.24 readout); the v3-B arm `instance_features` adds the anchor's
@@ -683,6 +693,8 @@ class H2SNN(nn.Module):
             scalars.append(self.path_gate.bias)
         if self.path_log_weight is not None:
             scalars.append(self.path_log_weight)
+        if self.explicit_encoder is not None:  # alpha, eta_t, gamma_t, the layer weights (v5)
+            scalars.extend(self.explicit_encoder.scalar_parameters())
         return scalars
 
     def alpha_parameters(self) -> list[nn.Parameter]:
@@ -823,8 +835,44 @@ class H2SNN(nn.Module):
         h0 = self.encode_nodes(x, node_type, global_node_id, label_full=label_full)
         if self.h0_only:
             return EncodedState(h0=h0, x_star=h0, representation=h0, operator=None)
+        if self.explicit:
+            if scope_index is not None or global_node_id is not None:
+                raise ValueError("propagation explicit_anchored is full batch (no mini-batch scopes).")
+            z = self._encode_explicit(h0, edge_index, edge_type, face_groups, num_nodes)
+            return EncodedState(h0=h0, x_star=z, representation=z, operator=None)
         return self._encode_anchored(h0, edge_index, edge_type, face_groups, num_nodes, epoch,
                                      scope_index, global_node_id)
+
+    # ------------------------------------------------------------------ v5 explicit encoder
+    def _encode_explicit(self, h0: torch.Tensor, edge_index: torch.Tensor, edge_type: torch.Tensor,
+                         face_groups: tuple[FaceGroup, ...], num_nodes: int) -> torch.Tensor:
+        """`Z` of the explicit multi-layer path-sheaf encoder. Face weights `w_f m_f`, `w_f = sigmoid(
+        gate(Dropout(latent_f)))` in (0, 1) (no `exp`); none under arm `no_path_cells`."""
+        groups = (() if self.arm == "no_path_cells"
+                  else tuple(group for group in face_groups if group.num_faces > 0))
+        weights = []
+        for group in groups:
+            latent = self._path_latent(h0, group)
+            if latent is None:
+                w = torch.sigmoid(self.path_log_weight).expand(group.num_faces)
+            else:
+                w = torch.sigmoid(self.path_gate(self.explicit_path_dropout(latent)).squeeze(-1))
+            if group.path_weight is not None:
+                w = w * group.path_weight.to(w.dtype)
+            weights.append(w)
+        if weights and self.training:
+            self.last_path_weights = tuple(w.detach() for w in weights)
+        if weights:
+            with torch.no_grad():
+                allw = torch.cat(weights)
+                self.last_path_stats = {"path_w_mean": float(allw.mean()), "path_w_max": float(allw.max())}
+        rel = self.relation_embedding.weight[edge_type]
+        self_inverse = torch.zeros(self.relation_embedding.weight.size(0), dtype=torch.bool,
+                                   device=h0.device)
+        if self.self_inverse_relations:
+            self_inverse[list(self.self_inverse_relations)] = True
+        return self.explicit_encoder(h0, edge_index, rel, self_inverse[edge_type], groups, weights,
+                                     num_nodes)
 
     # ------------------------------------------------------------------ v3-B anchored solve
     def _cell_weights(self, h0: torch.Tensor, geometry: torch.Tensor,
