@@ -2,7 +2,7 @@
 explicit_anchored`). L layers of
 
     X^{t+1} = GELU(LN_t((1 - alpha) X^t + alpha H0 - eta_t Dropout(Delta_hat_t (X^t W_t)))),   Z = sum_t beta_t X^t,
-(step 3-fix: GELU outside the residual; the maps of layer t are a function of X^t; maps start at tanh(2) = 0.964, W_t = I)
+(step 3-fix: GELU outside the residual; the maps of layer t are a function of X^t; maps start at tanh(1) = 0.762 (step 4: bias 1.0, was 2.0 = 0.964), W_t = I)
 
 with Delta_hat_t = D_t^{-1/2} (Delta_edge_t + gamma_t L_path_t) D_t^{-1/2} built from learned *non-orthogonal*
 node -> fact restriction maps and bounded WISP face weights (`w_f = sigmoid(g) m_f`). No solve (no PCG, no
@@ -70,7 +70,7 @@ class ExplicitLayer(nn.Module):
         self.edge_mlp = nn.Sequential(nn.Linear(2 * d + d_r, hidden), nn.GELU(), nn.Dropout(dropout),
                                       nn.Linear(hidden, out))
         nn.init.zeros_(self.edge_mlp[-1].weight)                # step 3-fix: raw = 0 at init, so every map
-        nn.init.zeros_(self.edge_mlp[-1].bias)                  # starts at tanh(2) = 0.964 (diag) / 0.964 I (general2)
+        nn.init.zeros_(self.edge_mlp[-1].bias)                  # starts at tanh(1) = 0.762 (diag) / 0.762 I (general2)
         self.weight = nn.Linear(d, d, bias=False)               # W_t
         nn.init.eye_(self.weight.weight)                        # step 3-fix: W_t = I at init
         self.norm = nn.LayerNorm(d)                             # LN_t
@@ -81,15 +81,15 @@ class ExplicitLayer(nn.Module):
     # ---- restriction maps -------------------------------------------------------------------------
     def maps(self, h0: torch.Tensor, edge_index: torch.Tensor, rel: torch.Tensor,
              self_inverse: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """`F_src, F_tgt` of every fact, `[E, K, ds, ds]` in [-1, 1], `tanh(2 I + MLP)` (0.964 I at init).
+        """`F_src, F_tgt` of every fact, `[E, K, ds, ds]` in [-1, 1], `tanh(1 I + MLP)` (0.762 I at init).
         For a self-inverse relation the target map is the source map of the swapped fact,
         `F_v(u, v) = F_u(v, u)`. `h0` here is the layer's input state `X^(t)`."""
         u, v = edge_index[0], edge_index[1]
         shape = (-1, self.k, self.ds, self.ds)
-        eye = torch.eye(self.ds, dtype=h0.dtype, device=h0.device)  # identity centring: tanh(2 I + raw)
+        eye = torch.eye(self.ds, dtype=h0.dtype, device=h0.device)  # identity centring: tanh(1 I + raw)
 
         def blocks(raw: torch.Tensor) -> torch.Tensor:
-            return torch.tanh(2.0 * eye + raw.reshape(shape))
+            return torch.tanh(1.0 * eye + raw.reshape(shape))
 
         both = self.edge_mlp(torch.cat([h0[u], h0[v], rel], dim=-1))
         half = both.size(-1) // 2
