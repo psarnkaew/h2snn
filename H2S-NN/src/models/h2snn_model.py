@@ -535,12 +535,24 @@ class H2SNN(nn.Module):
         self.last_path_stats: dict[str, float] = {}
         self.last_path_weights: tuple[torch.Tensor, ...] = ()
         self.explicit_encoder: ExplicitPathSheafEncoder | None = None
+        self.explicit_path_channel_gate: nn.Linear | None = None
         if self.explicit:
             self.explicit_encoder = ExplicitPathSheafEncoder(
                 d=d, d_r=model_config.d_r, layers=model_config.explicit_layers,
                 map_type=model_config.explicit_map_type, alpha_init=model_config.explicit_alpha_init,
                 dropout=model_config.explicit_layer_dropout, checkpointing=model_config.checkpointing)
             self.explicit_path_dropout = nn.Dropout(model_config.explicit_layer_dropout)
+            # M4: softplus base gate starts at 1.0 (not sigmoid(-0.693)=0.33), plus zero-init
+            # per-channel modulator 2*sigmoid(U h_f + b)_c starting at 1.0 (in base-LR + WD group).
+            softplus_one = math.log(math.expm1(1.0))
+            if self.path_gate is not None:
+                nn.init.constant_(self.path_gate.bias, softplus_one)
+                self.explicit_path_channel_gate = nn.Linear(hidden, self.explicit_encoder.k)
+                nn.init.zeros_(self.explicit_path_channel_gate.weight)
+                nn.init.zeros_(self.explicit_path_channel_gate.bias)
+            if self.path_log_weight is not None:
+                with torch.no_grad():
+                    self.path_log_weight.fill_(softplus_one)
 
         # Task head on the node representation x* (spec 1.25 Z3; h0 under h0_only_readout; [x*, h0]
         # under the arm ego_head, the 1.24 readout); the v3-B arm `instance_features` adds the anchor's
@@ -567,11 +579,12 @@ class H2SNN(nn.Module):
                 pooling=model_config.graph_pooling,
             )
         else:
+            nc_hidden = max(model_config.classifier_hidden_dim, d) if self.explicit else model_config.classifier_hidden_dim
             self.readout = nn.Sequential(
-                nn.Linear(representation_dim, model_config.classifier_hidden_dim),
+                nn.Linear(representation_dim, nc_hidden),
                 nn.GELU(),
                 nn.Dropout(model_config.classifier_dropout),
-                nn.Linear(model_config.classifier_hidden_dim, dims.num_classes),
+                nn.Linear(nc_hidden, dims.num_classes),
             )
         # v4-lean C: the signed low / high readout weights (own optimizer group, no weight decay).
         self.alpha_low: nn.Parameter | None = None
@@ -836,8 +849,8 @@ class H2SNN(nn.Module):
         if self.h0_only:
             return EncodedState(h0=h0, x_star=h0, representation=h0, operator=None)
         if self.explicit:
-            if scope_index is not None or global_node_id is not None:
-                raise ValueError("propagation explicit_anchored is full batch (no mini-batch scopes).")
+            # M5: supports both full-batch and disjoint minibatch local scopes (`encode_nodes` above
+            # already maps `global_node_id`, and each scope in a batch is a disjoint subgraph).
             z = self._encode_explicit(h0, edge_index, edge_type, face_groups, num_nodes)
             return EncodedState(h0=h0, x_star=z, representation=z, operator=None)
         return self._encode_anchored(h0, edge_index, edge_type, face_groups, num_nodes, epoch,
@@ -846,33 +859,49 @@ class H2SNN(nn.Module):
     # ------------------------------------------------------------------ v5 explicit encoder
     def _encode_explicit(self, h0: torch.Tensor, edge_index: torch.Tensor, edge_type: torch.Tensor,
                          face_groups: tuple[FaceGroup, ...], num_nodes: int) -> torch.Tensor:
-        """`Z` of the explicit multi-layer path-sheaf encoder. Face weights `w_f m_f`, `w_f = sigmoid(
-        gate(Dropout(latent_f)))` in (0, 1) (no `exp`); none under arm `no_path_cells`."""
+        """`Z` of the explicit multi-layer path-sheaf encoder. M4 channel-wise non-vanishing face
+        weights `w_{f,c} = m_f * clamp(softplus(g_scalar(h_f)), max=10) * 2*sigmoid(U h_f + b)_c`
+        of shape `[P, K]`; none under arm `no_path_cells`."""
+        assert self.explicit_encoder is not None
         groups = (() if self.arm == "no_path_cells"
                   else tuple(group for group in face_groups if group.num_faces > 0))
         weights = []
+        k = self.explicit_encoder.k
         for group in groups:
             latent = self._path_latent(h0, group)
             if latent is None:
-                w = torch.sigmoid(self.path_log_weight).expand(group.num_faces)
+                base_w = nn.functional.softplus(self.path_log_weight).clamp(max=10.0)
+                w = base_w.expand(group.num_faces, k)
             else:
-                w = torch.sigmoid(self.path_gate(self.explicit_path_dropout(latent)).squeeze(-1))
+                dropped = self.explicit_path_dropout(latent)
+                base_w = nn.functional.softplus(self.path_gate(dropped).squeeze(-1)).clamp(max=10.0)
+                if self.explicit_path_channel_gate is not None:
+                    chan_mod = 2.0 * torch.sigmoid(self.explicit_path_channel_gate(dropped))
+                    w = base_w.unsqueeze(-1) * chan_mod
+                else:
+                    w = base_w.unsqueeze(-1).expand(-1, k)
             if group.path_weight is not None:
-                w = w * group.path_weight.to(w.dtype)
+                w = w * group.path_weight.to(w.dtype).unsqueeze(-1)
             weights.append(w)
         if weights and self.training:
-            self.last_path_weights = tuple(w.detach() for w in weights)
+            # Adaptive WISP proposal expects one scalar weight [P] per face.
+            self.last_path_weights = tuple(w.detach().mean(dim=-1) for w in weights)
+        stats: dict[str, float] = {}
         if weights:
             with torch.no_grad():
                 allw = torch.cat(weights)
-                self.last_path_stats = {"path_w_mean": float(allw.mean()), "path_w_max": float(allw.max())}
+                stats["path_w_mean"] = float(allw.mean())
+                stats["path_w_max"] = float(allw.max())
         rel = self.relation_embedding.weight[edge_type]
         self_inverse = torch.zeros(self.relation_embedding.weight.size(0), dtype=torch.bool,
                                    device=h0.device)
         if self.self_inverse_relations:
             self_inverse[list(self.self_inverse_relations)] = True
-        return self.explicit_encoder(h0, edge_index, rel, self_inverse[edge_type], groups, weights,
-                                     num_nodes)
+        z = self.explicit_encoder(h0, edge_index, rel, self_inverse[edge_type], groups, weights,
+                                  num_nodes)
+        stats.update(self.explicit_encoder.last_diag_stats)
+        self.last_path_stats = stats
+        return z
 
     # ------------------------------------------------------------------ v3-B anchored solve
     def _cell_weights(self, h0: torch.Tensor, geometry: torch.Tensor,

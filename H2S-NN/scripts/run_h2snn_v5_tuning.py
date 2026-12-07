@@ -41,7 +41,7 @@ from scripts.run_h2snn_wandb_tuning import load_raw_config  # noqa: E402
 OBJECTIVE = "val_mean1"
 TEST_MEAN = "test_mean1"
 TRIAL_SEEDS: tuple[int, ...] = (0,)
-RUN_CAP = 50
+RUN_CAP = 100
 RESULTS_NAME = "results_v4.jsonl"
 BRAKE_FAILURES = 6
 # The W&B sweep's own run_cap counts crashed runs (a trial killed by h_rt). The trial cap is enforced here, on recorded
@@ -51,12 +51,19 @@ CLAIMS_DIR = "claims"
 DEADLINE_MARGIN_S = 600
 TRIAL_TIME_FACTOR = 1.3
 CELLS = ("acm", "dblp", "imdb", "imdb_ma")
-ARM = "Exp_diag_v3"
+ARM = "Exp_unified"
 
-# Step 4 order §2: the fixed keys of all four cells (one unified model); LP parity keys on the LP cell only.
+# Unified v5 model fixed keys (identical architecture & input policy across all datasets/tasks).
 FIXED: dict[str, dict[str, Any]] = {
-    "model": {"propagation": "explicit_anchored", "explicit_map_type": "diag", "explicit_alpha_init": 0.1},
-    "data": {"feature_normalization": "none"}}
+    "model": {
+        "propagation": "explicit_anchored",
+        "explicit_map_type": "diag",
+        "explicit_alpha_init": 0.1,
+        "featureless_init": "type_only",
+        "use_label_reuse": False,
+    },
+    "data": {"feature_normalization": "none"},
+}
 FIXED_LP: dict[str, dict[str, Any]] = {"model": {"lp_shared_head": True}, "data": {"decoder_type": "distmult"}}
 
 # sweep parameter name -> (config section, key, cast)
@@ -76,19 +83,18 @@ PARAM_PATHS: dict[str, tuple[str, str, type]] = {
 
 
 def space(task_type: str) -> dict[str, Any]:
-    """The Step 4 search space (docs/winplan/next_order.md §2); `classifier_dropout` is NC only (fixed 0.1 on LP)."""
+    """Unified expanded search space (wp-v5-unified); `classifier_dropout` is NC only (fixed 0.1 on LP)."""
     parameters: dict[str, Any] = {
-        "d": {"values": [32, 64, 128, 256]},
-        "lr": {"distribution": "log_uniform_values", "min": 3e-4, "max": 1e-2},
-        "weight_decay": {"values": [1e-4, 1e-3, 1e-2, 1e-1]},
-        "input_dropout": {"distribution": "uniform", "min": 0.1, "max": 0.7},
-        "encoder_dropout": {"distribution": "uniform", "min": 0.0, "max": 0.6},
-        "explicit_layer_dropout": {"distribution": "uniform", "min": 0.0, "max": 0.4},
-        "classifier_dropout": {"distribution": "uniform", "min": 0.0, "max": 0.5},
+        "d": {"values": [32, 64, 128, 256, 512]},
+        "lr": {"distribution": "log_uniform_values", "min": 1e-4, "max": 2e-2},
+        "weight_decay": {"values": [0.0, 1e-4, 1e-3, 1e-2, 1e-1, 0.5, 0.8]},
+        "input_dropout": {"distribution": "uniform", "min": 0.0, "max": 0.9},
+        "encoder_dropout": {"distribution": "uniform", "min": 0.0, "max": 0.9},
+        "explicit_layer_dropout": {"distribution": "uniform", "min": 0.0, "max": 0.6},
+        "classifier_dropout": {"distribution": "uniform", "min": 0.0, "max": 0.85},
         "explicit_layers": {"values": [2, 4, 6]},
-        "featureless_init": {"values": ["embedding", "type_only"]},
-        "wisp_max_length": {"values": [2, 3]},
-        "wisp_walks_per_anchor": {"values": [8, 16]},
+        "wisp_max_length": {"values": [2, 3, 4, 5]},
+        "wisp_walks_per_anchor": {"values": [8, 16, 32, 64]},
     }
     if task_type == "link_prediction":
         del parameters["classifier_dropout"]
