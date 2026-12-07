@@ -138,9 +138,8 @@ class ExplicitSheafTests(unittest.TestCase):
                                data.face_groups, data.num_nodes, epoch=-1)
         torch.testing.assert_close(enc.representation, enc.h0, atol=1e-6, rtol=0)
 
-    def test_m1_preact_preserves_negative_residual_and_nonlinearity(self) -> None:
-        """M1: Pre-Act GELU(LN(x)) inside diffusion keeps the residual stream signed (negative entries
-        not clamped >= 0) while injecting layer nonlinearity."""
+    def test_m1_frozen_operator_recurrence_fixed_point(self) -> None:
+        """M1: freezing one operator A with W_t=I, constant alpha/eta converges to (I + (eta/alpha) A)^{-1} H0."""
         from src.models.explicit_sheaf import ExplicitPathSheafEncoder
 
         torch.manual_seed(0)
@@ -149,18 +148,29 @@ class ExplicitSheafTests(unittest.TestCase):
         rel = torch.randn(edge_index.size(1), d_r)
         self_inv = torch.zeros(edge_index.size(1), dtype=torch.bool)
         h0 = torch.randn(num_nodes, d)
-        h0[1] = torch.tensor([-3.0, -2.0, -1.5, -4.0])
-        h0[0] = torch.tensor([3.0, 1.0, 2.0, 0.5])
-        enc = ExplicitPathSheafEncoder(d=d, d_r=d_r, layers=1, map_type="diag", alpha_init=0.2,
+        alpha_val, eta_val = 0.25, 0.2
+        enc = ExplicitPathSheafEncoder(d=d, d_r=d_r, layers=50, map_type="diag", alpha_init=alpha_val,
                                        dropout=0.0, checkpointing=False)
         enc.eval()
         with torch.no_grad():
-            x1 = enc._layer(0, h0, h0, edge_index, rel, self_inv, (), (), num_nodes,
-                            torch.sigmoid(enc.theta_alpha))
-            # Negative coordinates in h0 remain strongly negative (post-GELU would clamp > -0.17)
-            self.assertLess(float(x1.min()), -1.0)
-            # Layer output differs from zero-diffusion H0 when edges connect distinct nodes
-            self.assertGreater(float((x1 - h0).abs().max()), 1e-2)
+            # Constant eta across all layers; edge_mlp last layer is zero so maps are constant tanh(1) I.
+            eta_logit = torch.logit(torch.tensor(eta_val))
+            for layer in enc.layers:
+                layer.theta_eta.fill_(eta_logit)
+            # Read out only the final state X^L
+            enc.layer_weights.fill_(-1.0 / 51.0)
+            enc.layer_weights[-1].add_(1.0)
+            z = enc(h0, edge_index, rel, self_inv, (), (), num_nodes)
+            # Build exact matrix A of _delta_hat for one channel (all channels share tanh(1) at init)
+            op = enc._operator(enc.layers[0], enc.layers[0].norm(h0), edge_index, rel, self_inv, (), (), num_nodes)
+            eye_n = torch.eye(num_nodes)
+            a_cols = []
+            for j in range(num_nodes):
+                ej = eye_n[:, j].unsqueeze(-1).expand(num_nodes, d).reshape(num_nodes, d, 1)
+                a_cols.append(enc._delta_hat(op, edge_index, ej, num_nodes)[:, 0, 0])
+            a_mat = torch.stack(a_cols, dim=1)
+            expected = torch.linalg.solve(torch.eye(num_nodes) + (eta_val / alpha_val) * a_mat, h0)
+        torch.testing.assert_close(z, expected, atol=1e-4, rtol=1e-4)
 
     def test_m2_signed_depth_mixer_and_optimizer_groups(self) -> None:
         """M2: signed B implements H0 - X^1; every trainable parameter belongs to exactly one optimizer group."""

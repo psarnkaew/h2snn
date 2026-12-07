@@ -231,11 +231,10 @@ class ExplicitPathSheafEncoder(nn.Module):
 
     def _layer(self, index: int, x: torch.Tensor, h0, edge_index, rel, self_inverse, groups, weights,
                num_nodes: int, alpha: torch.Tensor) -> torch.Tensor:
-        # M1 (Pre-Act): LN(x) for maps, GELU(LN(x)) -> W_t for nonlinear diffusion, signed linear residual.
+        # M1: Pre-Norm maps from LN_t(X^t); raw X^t through W_t and signed linear residual (no GELU).
         layer = self.layers[index]
-        x_norm = layer.norm(x)
-        op = self._operator(layer, x_norm, edge_index, rel, self_inverse, groups, weights, num_nodes)
-        xw = layer.weight(nn.functional.gelu(x_norm)).reshape(num_nodes, self.k, self.ds)
+        op = self._operator(layer, layer.norm(x), edge_index, rel, self_inverse, groups, weights, num_nodes)
+        xw = layer.weight(x).reshape(num_nodes, self.k, self.ds)
         delta, edge_normed, path_normed = self._delta_hat_parts(op, edge_index, xw, num_nodes)
         delta_flat = delta.reshape(num_nodes, self.d)
         eta = torch.sigmoid(layer.theta_eta)
