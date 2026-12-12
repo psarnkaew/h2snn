@@ -1499,6 +1499,10 @@ class ModelConfig:
     explicit_path_mode: str = "full"
     explicit_readout_mode: str = "sum"
     explicit_rel_norm: bool = False
+    explicit_rel_norm_mode: str = "scalar"
+    explicit_no_weight: bool = False
+    explicit_free_beta: bool = False
+    classifier_type: str = "mlp"
     label_channel_prune_backtrack: bool = False
     label_channel_fusion: str = "linear"
     multilabel_logit_norm: bool = False
@@ -1549,9 +1553,19 @@ class ModelConfig:
         for name in ("explicit_final_norm", "explicit_share_weight", "explicit_rel_1hop",
                      "explicit_disable_anchor", "explicit_two_branch", "explicit_rel_attn", "lp_l2_norm",
                      "explicit_aug_degree", "explicit_static_maps", "explicit_fixed_lphp",
+                     "explicit_rel_norm", "explicit_no_weight", "explicit_free_beta",
                      "label_channel_prune_backtrack", "multilabel_logit_norm"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"model.{name} must be a boolean, got {getattr(self, name)!r}.")
+        if self.explicit_rel_norm_mode not in ("scalar", "channel"):
+            raise ValueError(
+                "model.explicit_rel_norm_mode must be 'scalar' or 'channel', "
+                f"got {self.explicit_rel_norm_mode!r}."
+            )
+        if self.classifier_type not in ("mlp", "linear"):
+            raise ValueError(
+                f"model.classifier_type must be 'mlp' or 'linear', got {self.classifier_type!r}."
+            )
         if self.explicit_path_transport not in ("tanh", "unit"):
             raise ValueError(
                 f"model.explicit_path_transport must be 'tanh' or 'unit', got {self.explicit_path_transport!r}."
@@ -1702,6 +1716,10 @@ class ModelConfig:
             explicit_path_mode=str(raw.get("explicit_path_mode", "full")),
             explicit_readout_mode=str(raw.get("explicit_readout_mode", "sum")),
             explicit_rel_norm=bool(raw.get("explicit_rel_norm", False)),
+            explicit_rel_norm_mode=str(raw.get("explicit_rel_norm_mode", "scalar")),
+            explicit_no_weight=bool(raw.get("explicit_no_weight", False)),
+            explicit_free_beta=bool(raw.get("explicit_free_beta", False)),
+            classifier_type=str(raw.get("classifier_type", "mlp")),
             label_channel_prune_backtrack=raw.get("label_channel_prune_backtrack", False),
             label_channel_fusion=str(raw.get("label_channel_fusion", "linear")),
             multilabel_logit_norm=raw.get("multilabel_logit_norm", False),
@@ -2059,6 +2077,10 @@ EXTRA_DEFAULT_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "explicit_path_mode"), "full"),
     (("model", "explicit_readout_mode"), "sum"),
     (("model", "explicit_rel_norm"), False),
+    (("model", "explicit_rel_norm_mode"), "scalar"),
+    (("model", "explicit_no_weight"), False),
+    (("model", "explicit_free_beta"), False),
+    (("model", "classifier_type"), "mlp"),
     (("data", "wisp_stratified"), False),
     (("model", "label_channel_prune_backtrack"), False),
     (("model", "label_channel_fusion"), "linear"),

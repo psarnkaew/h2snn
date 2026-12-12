@@ -172,6 +172,7 @@ def build_node_classification_paths(
             max_length=config.data.wisp_max_length,
             seed=seed,
             proposal=proposal,  # training draws only (Part H3); the evaluation draw uses p
+            stratified=config.data.wisp_stratified,
         )
     if is_literature_row(config.data):
         # Part O (O3): the fixed-literature-schema row; the list is LITERATURE_METAPATHS, never

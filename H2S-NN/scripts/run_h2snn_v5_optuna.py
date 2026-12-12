@@ -58,7 +58,7 @@ from scripts.run_h2snn_v5_tuning import (  # noqa: E402
 from scripts.run_h2snn_wandb_tuning import load_raw_config  # noqa: E402
 from src.configs.config import TrainConfig  # noqa: E402
 
-ARMS = ("base", "dims", "two_branch", "two_branch_lc", "rel_attn", "full_v6", "unified_v61", "unified_v62", "unified_v63")
+ARMS = ("base", "dims", "two_branch", "two_branch_lc", "rel_attn", "full_v6", "unified_v61", "unified_v62", "unified_v63", "unified_v7")
 ARM_FIXED: dict[str, dict[str, Any]] = {
     "base": {},
     "dims": {},
@@ -84,6 +84,19 @@ ARM_FIXED: dict[str, dict[str, Any]] = {
         "label_channel_prune_backtrack": True,
         "label_channel_fusion": "gated_fast",
     },
+    "unified_v7": {
+        "explicit_two_branch": True,
+        "explicit_aug_degree": True,
+        "explicit_path_layers": 2,
+        "explicit_share_weight": True,
+        "explicit_edge_mlp_hidden_dim": 64,
+        "face_mlp_hidden_dim": 64,
+        "d_r": 16,
+        "featureless_init": "type_only",
+        "label_channel_hops": 0,
+        "label_mask_rate": 0.5,
+        "label_dropout": 0.2,
+    },
 }
 
 PARAM_PATHS: dict[str, tuple[str, str, type]] = {
@@ -108,6 +121,12 @@ PARAM_PATHS: dict[str, tuple[str, str, type]] = {
     "explicit_path_mode": ("model", "explicit_path_mode", str),
     "explicit_readout_mode": ("model", "explicit_readout_mode", str),
     "explicit_rel_norm": ("model", "explicit_rel_norm", bool),
+    "explicit_rel_norm_mode": ("model", "explicit_rel_norm_mode", str),
+    "explicit_no_weight": ("model", "explicit_no_weight", bool),
+    "explicit_free_beta": ("model", "explicit_free_beta", bool),
+    "classifier_type": ("model", "classifier_type", str),
+    "use_label_reuse": ("model", "use_label_reuse", bool),
+    "resample_paths": ("data", "resample_paths", bool),
     "explicit_share_weight": ("model", "explicit_share_weight", bool),
     "explicit_static_maps": ("model", "explicit_static_maps", bool),
     "feature_normalization": ("data", "feature_normalization", str),
@@ -124,8 +143,10 @@ def arm_base(raw_control: dict[str, Any], arm: str, *, final_norm: bool = False)
         for section, values in fixed.items():
             raw.setdefault(section, {}).update(values)
     raw.setdefault("model", {}).update(ARM_FIXED[arm])
-    if arm in ("unified_v61", "unified_v62", "unified_v63") and lp:
+    if arm in ("unified_v61", "unified_v62", "unified_v63", "unified_v7") and lp:
         raw.setdefault("data", {})["lp_mask_train_edges"] = True
+    if arm == "unified_v7":
+        raw.setdefault("data", {})["wisp_stratified"] = True
     if final_norm:
         raw["model"]["explicit_final_norm"] = True
     TrainConfig.from_dict(copy.deepcopy(raw))
@@ -148,6 +169,10 @@ def apply_params_v6(raw_base: dict[str, Any], params: dict[str, Any]) -> dict[st
         else:
             p["multilabel_pos_weight"] = ml_mode
             p["multilabel_logit_norm"] = False
+    rn_choice = p.pop("explicit_rel_norm_choice", None)
+    if rn_choice is not None:
+        p["explicit_rel_norm"] = (rn_choice != "off")
+        p["explicit_rel_norm_mode"] = "channel" if rn_choice == "channel" else "scalar"
     if "featureless_init" in p and p["featureless_init"] != "hybrid_d3" and "emb_dropout" in p:
         p["emb_dropout"] = 0.0
     if p.get("label_channel_hops") == 0 and "label_channel_dropout" in p:
@@ -163,7 +188,35 @@ def apply_params_v6(raw_base: dict[str, Any], params: dict[str, Any]) -> dict[st
 
 
 def suggest_params(trial: optuna.Trial, *, arm: str, task_type: str, cell: str = "") -> dict[str, Any]:
-    params: dict[str, Any] = {
+    if arm == "unified_v7":
+        params: dict[str, Any] = {
+            "lr": trial.suggest_float("lr", 1e-4, 2e-2, log=True),
+            "weight_decay": trial.suggest_categorical("weight_decay", [0.0, 1e-4, 1e-3, 1e-2, 1e-1, 0.5, 0.8]),
+            "optim_scheduler": trial.suggest_categorical("optim_scheduler", ["none", "cosine_restarts", "reduce_on_plateau"]),
+            "input_dropout": trial.suggest_float("input_dropout", 0.0, 0.9),
+            "encoder_dropout": trial.suggest_float("encoder_dropout", 0.0, 0.9),
+            "explicit_layer_dropout": trial.suggest_float("explicit_layer_dropout", 0.0, 0.6),
+            "d": trial.suggest_categorical("d", [32, 64, 128, 256]),
+            "node_bottleneck_dim": trial.suggest_categorical("node_bottleneck_dim", [0, 16, 32, 64]),
+            "explicit_layers": trial.suggest_categorical("explicit_layers", [2, 4, 6, 8, 10]),
+            "wisp_max_length": trial.suggest_categorical("wisp_max_length", [2, 3, 4]),
+            "wisp_walks_per_anchor": trial.suggest_categorical("wisp_walks_per_anchor", [8, 16, 32]),
+            "resample_paths": trial.suggest_categorical("resample_paths", [False, True]),
+            "explicit_no_weight": trial.suggest_categorical("explicit_no_weight", [False, True]),
+            "explicit_free_beta": trial.suggest_categorical("explicit_free_beta", [False, True]),
+            "explicit_static_maps": trial.suggest_categorical("explicit_static_maps", [False, True]),
+            "explicit_rel_norm_choice": trial.suggest_categorical("explicit_rel_norm_choice", ["off", "scalar", "channel"]),
+            "explicit_map_type": trial.suggest_categorical("explicit_map_type", ["diag", "ortho2"]),
+            "explicit_readout_mode": trial.suggest_categorical("explicit_readout_mode", ["sum", "multi_view"]),
+        }
+        if task_type != "link_prediction":
+            params["classifier_dropout"] = trial.suggest_float("classifier_dropout", 0.0, 0.85)
+            params["classifier_type"] = trial.suggest_categorical("classifier_type", ["mlp", "linear"])
+            params["use_label_reuse"] = trial.suggest_categorical("use_label_reuse", [False, True])
+            if cell == "imdb":
+                params["multilabel_mode"] = trial.suggest_categorical("multilabel_mode", ["balanced", "logit_norm"])
+        return params
+    params = {
         "lr": trial.suggest_float("lr", 1e-4, 2e-2, log=True),
         "weight_decay": trial.suggest_categorical("weight_decay", [0.0, 1e-4, 1e-3, 1e-2, 1e-1, 0.5, 0.8]),
         "input_dropout": trial.suggest_float("input_dropout", 0.0, 0.9),

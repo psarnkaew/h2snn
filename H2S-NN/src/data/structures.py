@@ -109,6 +109,8 @@ class PreparedH2SData:
     # v4-lean B (`model.use_label_reuse`): `[N_target, num_classes]` float label input of the target nodes
     # (zero rows = no label visible), attached by the node-classification trainer; None = off.
     label_input: torch.Tensor | None = None
+    # Schema-free meta-path training-label channels `[N_target, P * C]` (0 on val/test; diagonal removed).
+    label_channels: torch.Tensor | None = None
 
     @property
     def num_nodes(self) -> int:
@@ -148,4 +150,5 @@ class PreparedH2SData:
                             else self.global_node_id.to(device)),
             scope_index=None if self.scope_index is None else self.scope_index.to(device),
             label_input=None if self.label_input is None else self.label_input.to(device),
+            label_channels=None if self.label_channels is None else self.label_channels.to(device),
         )

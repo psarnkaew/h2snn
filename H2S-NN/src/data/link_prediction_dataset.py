@@ -839,6 +839,7 @@ def build_link_path_groups(
             walks_per_anchor=config.data.wisp_walks_per_anchor,
             max_length=config.data.wisp_max_length,
             seed=seed,
+            stratified=config.data.wisp_stratified,
         )
     if config.data.path_sampler == "dfs":
         return build_typed_path_face_groups(
@@ -893,6 +894,11 @@ def build_link_prediction_dataset(config: TrainConfig) -> PreparedLinkPredData:
         data = local_hgb_data.data
     else:
         data = _load_link_pred_hetero_data(config)
+
+    if config.data.feature_normalization == "row":
+        from torch_geometric.transforms import NormalizeFeatures
+
+        data = NormalizeFeatures()(data)
 
     raw_x, node_type, node_type_names, node_slices, feature_dims = stack_node_features(data)
     edge_index, edge_type, relation_names, relation_tuples = flatten_edges(data, node_slices)

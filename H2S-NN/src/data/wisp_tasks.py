@@ -46,14 +46,16 @@ def build_link_wisp_path_groups(edge_index: torch.Tensor, edge_type: torch.Tenso
                                 node_type: torch.Tensor, self_inverse: tuple[int, ...],
                                 node_slices: dict[str, tuple[int, int]],
                                 target_relation: tuple[str, str, str], walks_per_anchor: int,
-                                max_length: int, seed: int) -> tuple[FaceGroup, ...]:
+                                max_length: int, seed: int,
+                                stratified: bool = False) -> tuple[FaceGroup, ...]:
     """One WISP draw on the message graph `edge_index` from both endpoint types."""
     require_walks_per_anchor(walks_per_anchor, "link prediction")
     return build_wisp_path_groups(
         edge_index=edge_index, edge_type=edge_type, node_type=node_type,
         self_inverse=self_inverse,
         anchors=link_prediction_anchors(node_slices, target_relation).to(edge_index.device),
-        walks_per_anchor=walks_per_anchor, max_length=max_length, seed=seed)
+        walks_per_anchor=walks_per_anchor, max_length=max_length, seed=seed,
+        stratified=stratified)
 
 
 def graph_draw_seed(draw_seed: int, graph_id: int) -> int:

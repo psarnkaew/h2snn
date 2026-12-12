@@ -781,6 +781,77 @@ class ExplicitSheafTests(unittest.TestCase):
                 groups = build_parameter_groups(model, cfg)
                 self.assertEqual(sum(len(g["params"]) for g in groups), len(list(model.parameters())))
 
+    def test_v7_pure_sheaf_spectral_upgrades(self) -> None:
+        from dataclasses import replace
+        from src.builders import build_parameter_groups
+
+        for map_type in ("diag", "ortho2"):
+            with self.subTest(map_type=map_type):
+                cfg, data, model = _nc(
+                    map_type, "full", d=8, explicit_layers=3,
+                    explicit_two_branch=True, explicit_path_layers=2,
+                    explicit_aug_degree=True, explicit_rel_norm=True,
+                    explicit_rel_norm_mode="channel",
+                    explicit_no_weight=True,
+                    explicit_free_beta=True,
+                    classifier_type="linear",
+                    use_label_reuse=True,
+                    featureless_init="type_only",
+                )
+                enc = model.explicit_encoder
+                assert enc is not None and enc.rel_norm_logits is not None
+                # 1. W_t == Identity (no_weight=True)
+                self.assertIsInstance(enc.layers[0].weight, torch.nn.Identity)
+                self.assertIsInstance(enc.path_layers_list[0].weight, torch.nn.Identity)
+                # 2. free_beta puts layer_weights & path_layer_weights in scalar_parameters()
+                scalar_ids = {id(p) for p in model.scalar_parameters()}
+                self.assertIn(id(enc.layer_weights), scalar_ids)
+                self.assertIn(id(enc.path_layer_weights), scalar_ids)
+                self.assertIn(id(enc.rel_norm_logits), scalar_ids)
+                # 3. linear classifier head has exactly Dropout + 1 Linear
+                self.assertEqual(len(model.readout), 2)
+                self.assertIsInstance(model.readout[1], torch.nn.Linear)
+                # 4. channel-wise rel_norm has shape [R, K] and satisfies exact symmetry & spectrum in [0, 2]
+                self.assertEqual(tuple(enc.rel_norm_logits.shape), (enc.num_relations, enc.k))
+                with torch.no_grad():
+                    torch.manual_seed(9)
+                    enc.rel_norm_logits.copy_(torch.randn_like(enc.rel_norm_logits))
+                model.eval()
+                with torch.no_grad():
+                    h0 = model.encode_nodes(data.x, data.node_type)
+                    rel = model.relation_embedding.weight[data.edge_type]
+                    si = torch.zeros(model.relation_embedding.weight.size(0), dtype=torch.bool)
+                    if model.self_inverse_relations:
+                        si[list(model.self_inverse_relations)] = True
+                    op = enc._operator_rel_norm(
+                        enc.layers[0], enc.layers[0].norm(h0), data.edge_index, data.edge_type,
+                        rel, si[data.edge_type], (), (), data.num_nodes, node_type=data.node_type,
+                    )
+                    x_p = torch.randn(data.num_nodes, enc.k, enc.ds)
+                    y_p = torch.randn(data.num_nodes, enc.k, enc.ds)
+                    dx = enc._delta_hat(op, data.edge_index, x_p, data.num_nodes)
+                    dy = enc._delta_hat(op, data.edge_index, y_p, data.num_nodes)
+                    self.assertAlmostEqual(float((x_p * dy).sum()), float((dx * y_p).sum()), places=4)
+                    quad = float((x_p * dx).sum())
+                    self.assertGreaterEqual(quad, -1e-5)
+                    self.assertLessEqual(quad, 2.0 * float((x_p * x_p).sum()) + 1e-4)
+                # 5. End-to-end forward/backward with Sheaf-native label_reuse
+                label_in = torch.nn.functional.one_hot(data.target_y.long(), data.num_classes).float()
+                label_in = label_in * data.target_train_mask.unsqueeze(1).float()
+                data_lr = replace(data, label_input=label_in)
+                model.train()
+                out = model(data_lr, epoch=0)
+                loss = torch.nn.functional.cross_entropy(
+                    out.logits[data.target_train_mask], data.target_y[data.target_train_mask]
+                )
+                loss.backward()
+                self.assertTrue(bool(torch.isfinite(loss)))
+                self.assertGreater(float(enc.rel_norm_logits.grad.abs().sum()), 0.0)
+                self.assertGreater(float(enc.layer_weights.grad.abs().sum()), 0.0)
+                self.assertGreater(float(model.node_encoder.label_encoder.weight.grad.abs().sum()), 0.0)
+                groups = build_parameter_groups(model, cfg)
+                self.assertEqual(sum(len(g["params"]) for g in groups), len(list(model.parameters())))
+
 
 if __name__ == "__main__":
     unittest.main()

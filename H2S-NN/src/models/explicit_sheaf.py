@@ -86,7 +86,9 @@ class ResidualLowRankLinear(nn.Module):
         return x + self.up(self.down(x))
 
 
-def _make_layer_weight(d: int, w_rank: int) -> nn.Module:
+def _make_layer_weight(d: int, w_rank: int, no_weight: bool = False) -> nn.Module:
+    if no_weight:
+        return nn.Identity()
     if w_rank > 0:
         return ResidualLowRankLinear(d, w_rank)
     w = nn.Linear(d, d, bias=False)
@@ -95,14 +97,14 @@ def _make_layer_weight(d: int, w_rank: int) -> nn.Module:
 
 
 class ExplicitLayer(nn.Module):
-    """Per-layer transform `W_t` (or shared `W`), pre-norm `LN_t`, dropout, and diffusion scalars `eta_t`, `gamma_t`.
+    """Per-layer transform `W_t` (or shared `W`, or Identity `no_weight`), pre-norm `LN_t`, dropout, and diffusion scalars `eta_t`, `gamma_t`.
     Restriction maps are predicted by the encoder's shared `edge_mlp` from `LN_t(X^t)` (M3)."""
 
     def __init__(self, d: int, dropout: float, shared_weight: nn.Module | None = None,
-                 w_rank: int = 0, has_gamma: bool = True) -> None:
+                 w_rank: int = 0, has_gamma: bool = True, no_weight: bool = False) -> None:
         super().__init__()
         self.d = d
-        self.weight = shared_weight if shared_weight is not None else _make_layer_weight(d, w_rank)
+        self.weight = shared_weight if shared_weight is not None else _make_layer_weight(d, w_rank, no_weight=no_weight)
         self.norm = nn.LayerNorm(d)                             # pre-norm LN_t for map prediction
         self.dropout = nn.Dropout(dropout)
         self.theta_eta = nn.Parameter(torch.zeros(()))          # eta = sigmoid(0) = 0.5
@@ -125,7 +127,8 @@ class ExplicitPathSheafEncoder(nn.Module):
                  aug_degree: bool = False, static_maps: bool = False, fixed_lphp: bool = False,
                  path_transport: str = "tanh", path_mode: str = "full",
                  num_node_types: int = 0, readout_mode: str = "sum",
-                 rel_norm: bool = False) -> None:
+                 rel_norm: bool = False, rel_norm_mode: str = "scalar",
+                 no_weight: bool = False, free_beta: bool = False) -> None:
         super().__init__()
         if layers < 1:
             raise ValueError(f"explicit_layers must be >= 1, got {layers}.")
@@ -161,11 +164,17 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.path_mode = str(path_mode)
         self.readout_mode = str(readout_mode)
         self.use_rel_norm = bool(rel_norm)
+        self.rel_norm_mode = str(rel_norm_mode)
+        self.no_weight = bool(no_weight)
+        self.free_beta = bool(free_beta)
         self.num_node_types = int(num_node_types)
+        if self.rel_norm_mode not in ("scalar", "channel"):
+            raise ValueError(f"explicit_rel_norm_mode must be 'scalar' or 'channel', got {self.rel_norm_mode!r}.")
         if self.use_rel_norm and self.num_relations < 1:
             raise ValueError(f"explicit_rel_norm requires num_relations >= 1, got {self.num_relations}.")
+        rel_shape = (self.num_relations, self.k) if self.rel_norm_mode == "channel" else (self.num_relations,)
         self.rel_norm_logits: nn.Parameter | None = (
-            nn.Parameter(torch.full((self.num_relations,), math.log(math.expm1(1.0))))
+            nn.Parameter(torch.full(rel_shape, math.log(math.expm1(1.0))))
             if self.use_rel_norm else None
         )
         self.path_node_type_logits: nn.Parameter | None = (
@@ -184,9 +193,10 @@ class ExplicitPathSheafEncoder(nn.Module):
                                       nn.Linear(hidden, out))
         nn.init.zeros_(self.edge_mlp[-1].weight)                # raw = 0 at init -> tanh(1 I) = 0.762 I
         nn.init.zeros_(self.edge_mlp[-1].bias)
-        shared_w = _make_layer_weight(d, w_rank) if self.use_share_weight else None
+        shared_w = _make_layer_weight(d, w_rank, no_weight=self.no_weight) if (self.use_share_weight or self.no_weight) else None
         self.layers = nn.ModuleList([
-            ExplicitLayer(d, dropout, shared_weight=shared_w, w_rank=w_rank, has_gamma=not self.use_two_branch)
+            ExplicitLayer(d, dropout, shared_weight=shared_w, w_rank=w_rank,
+                          has_gamma=not self.use_two_branch, no_weight=self.no_weight)
             for _ in range(layers)
         ])
         self.theta_alpha = nn.Parameter(torch.tensor(math.log(alpha_init / (1.0 - alpha_init))))
@@ -201,9 +211,10 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.branch_norm_path: nn.LayerNorm | None = None
         self.branch_gate: nn.Sequential | None = None
         if self.use_two_branch:
-            shared_w_path = _make_layer_weight(d, w_rank) if self.use_share_weight else None
+            shared_w_path = _make_layer_weight(d, w_rank, no_weight=self.no_weight) if (self.use_share_weight or self.no_weight) else None
             self.path_layers_list = nn.ModuleList([
-                ExplicitLayer(d, dropout, shared_weight=shared_w_path, w_rank=w_rank, has_gamma=False)
+                ExplicitLayer(d, dropout, shared_weight=shared_w_path, w_rank=w_rank,
+                              has_gamma=False, no_weight=self.no_weight)
                 for _ in range(self.num_path_layers)
             ])
             self.theta_alpha_path = nn.Parameter(torch.tensor(math.log(alpha_init / (1.0 - alpha_init))))
@@ -285,6 +296,10 @@ class ExplicitPathSheafEncoder(nn.Module):
             scalars.append(self.path_node_type_logits)
         if self.rel_norm_logits is not None:
             scalars.append(self.rel_norm_logits)
+        if self.free_beta:
+            scalars.append(self.layer_weights)
+            if self.path_layer_weights is not None:
+                scalars.append(self.path_layer_weights)
         return scalars
 
     def layer_betas(self) -> torch.Tensor:
@@ -598,7 +613,8 @@ class ExplicitPathSheafEncoder(nn.Module):
                 eye = torch.eye(self.ds, dtype=x_norm.dtype, device=x_norm.device)
                 self.last_activity.append(float(((f_src - eye).abs().mean() + (f_tgt - eye).abs().mean()) / 2))
         rel_terms = []
-        mass = x_norm.new_zeros((num_nodes,))
+        is_channel_rel = (self.rel_norm_mode == "channel")
+        mass = x_norm.new_zeros((num_nodes, k)) if is_channel_rel else x_norm.new_zeros((num_nodes, 1))
         for r in range(self.num_relations):
             mask = edge_type == r
             if not bool(mask.any()):
@@ -607,21 +623,25 @@ class ExplicitPathSheafEncoder(nn.Module):
             active = torch.zeros(num_nodes, dtype=torch.bool, device=x_norm.device)
             active[ur] = True
             active[vr] = True
-            mass = mass + w_rel[r] * active.to(x_norm.dtype)
+            wr = w_rel[r]
+            if is_channel_rel:
+                mass = mass + active.to(x_norm.dtype).unsqueeze(-1) * wr.unsqueeze(0)
+            else:
+                mass = mass + active.to(x_norm.dtype).unsqueeze(-1) * wr
             if is_ortho2:
                 deg_r = x_norm.new_zeros((num_nodes, k))
                 ones = x_norm.new_ones((ur.size(0), k))
                 deg_r.index_add_(0, ur, ones)
                 deg_r.index_add_(0, vr, ones)
                 inv_r = self._inv_sqrt_degree(deg_r)
-                rel_terms.append((ur, vr, (c_src[mask], s_src[mask]), (c_tgt[mask], s_tgt[mask]), inv_r, w_rel[r]))
+                rel_terms.append((ur, vr, (c_src[mask], s_src[mask]), (c_tgt[mask], s_tgt[mask]), inv_r, wr))
             else:
                 fs_r, ft_r = f_src[mask], f_tgt[mask]
                 deg_r = x_norm.new_zeros((num_nodes, k, ds, ds))
                 deg_r.index_add_(0, ur, _gram(fs_r))
                 deg_r.index_add_(0, vr, _gram(ft_r))
                 inv_r = self._inv_sqrt_degree(deg_r)
-                rel_terms.append((ur, vr, fs_r, ft_r, inv_r, w_rel[r]))
+                rel_terms.append((ur, vr, fs_r, ft_r, inv_r, wr))
         inv_sqrt_m = mass.clamp_min(_EPS).rsqrt()
         paths = []
         inv_sqrt_path = None
@@ -642,7 +662,7 @@ class ExplicitPathSheafEncoder(nn.Module):
         terms for diagnostics, x `[N, K, ds]`."""
         if isinstance(op[0], str) and op[0] == "rel_norm":
             _, rel_terms, inv_sqrt_m, paths, inv_sqrt_path, gamma = op
-            xm = inv_sqrt_m[:, None, None] * x
+            xm = inv_sqrt_m.unsqueeze(-1) * x
             edge_sum = torch.zeros_like(x)
             is_ortho2 = (self.map_type == "ortho2")
             for ur, vr, fs_r, ft_r, inv_r, wr in rel_terms:
@@ -656,8 +676,9 @@ class ExplicitPathSheafEncoder(nn.Module):
                     diff = _mv(fs_r, xt[ur]) - _mv(ft_r, xt[vr])
                     out_r.index_add_(0, ur, _mtv(fs_r, diff))
                     out_r.index_add_(0, vr, -_mtv(ft_r, diff))
-                edge_sum = edge_sum + wr * self._apply_inv_sqrt(inv_r, out_r)
-            edge_normed = inv_sqrt_m[:, None, None] * edge_sum
+                wr_b = wr.view(1, -1, 1) if wr.ndim == 1 else wr
+                edge_sum = edge_sum + wr_b * self._apply_inv_sqrt(inv_r, out_r)
+            edge_normed = inv_sqrt_m.unsqueeze(-1) * edge_sum
             if paths and inv_sqrt_path is not None:
                 xt_p = self._apply_inv_sqrt(inv_sqrt_path, x)
                 p_out = self._accumulate_path_energy(paths, xt_p, gamma)

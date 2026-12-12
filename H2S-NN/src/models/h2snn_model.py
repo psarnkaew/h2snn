@@ -596,7 +596,10 @@ class H2SNN(nn.Module):
                 path_mode=model_config.explicit_path_mode,
                 num_node_types=dims.num_node_types,
                 readout_mode=model_config.explicit_readout_mode,
-                rel_norm=model_config.explicit_rel_norm)
+                rel_norm=model_config.explicit_rel_norm,
+                rel_norm_mode=model_config.explicit_rel_norm_mode,
+                no_weight=model_config.explicit_no_weight,
+                free_beta=model_config.explicit_free_beta)
             self.explicit_path_dropout = nn.Dropout(model_config.explicit_layer_dropout)
             # M4: softplus base gate starts at 1.0 (not sigmoid(-0.693)=0.33), plus zero-init
             # per-channel modulator 2*sigmoid(U h_f + b)_c starting at 1.0 (in base-LR + WD group).
@@ -637,13 +640,19 @@ class H2SNN(nn.Module):
                 pooling=model_config.graph_pooling,
             )
         else:
-            nc_hidden = max(model_config.classifier_hidden_dim, d) if self.explicit else model_config.classifier_hidden_dim
-            self.readout = nn.Sequential(
-                nn.Linear(representation_dim, nc_hidden),
-                nn.GELU(),
-                nn.Dropout(model_config.classifier_dropout),
-                nn.Linear(nc_hidden, dims.num_classes),
-            )
+            if model_config.classifier_type == "linear":
+                self.readout = nn.Sequential(
+                    nn.Dropout(model_config.classifier_dropout),
+                    nn.Linear(representation_dim, dims.num_classes),
+                )
+            else:
+                nc_hidden = max(model_config.classifier_hidden_dim, d) if self.explicit else model_config.classifier_hidden_dim
+                self.readout = nn.Sequential(
+                    nn.Linear(representation_dim, nc_hidden),
+                    nn.GELU(),
+                    nn.Dropout(model_config.classifier_dropout),
+                    nn.Linear(nc_hidden, dims.num_classes),
+                )
         self.label_channel_dropout = float(model_config.label_channel_dropout)
         self.label_channel_fusion = str(model_config.label_channel_fusion)
         self.multilabel_logit_norm = bool(model_config.multilabel_logit_norm)

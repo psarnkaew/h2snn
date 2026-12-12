@@ -210,7 +210,8 @@ def sample_wisp_walks(graph: ActionGraph, node_type: torch.Tensor, anchors: torc
                       generator: "int | torch.Generator | None" = None,
                       proposal: Proposal | None = None, *,
                       anchor_seed: torch.Tensor | None = None,
-                      anchor_index: torch.Tensor | None = None) -> WispDraw:
+                      anchor_index: torch.Tensor | None = None,
+                      stratified: bool = False) -> WispDraw:
     """WISP walks on `graph`'s device. Random numbers (card 14): walk `k` of anchor `a` reads the
     counter stream of seed `anchor_seed[a]` (default: every anchor the draw's seed `generator`) at
     walk index `anchor_index[a] * r + k` (default: the anchor's position), so a chunk's or a
@@ -239,7 +240,13 @@ def sample_wisp_walks(graph: ActionGraph, node_type: torch.Tensor, anchors: torc
 
     num_actions = graph.num_actions
     node_type = node_type.to(device)
-    length = 2 + (uniform(0) * (max_length - 1)).long().clamp(max=max_length - 2)
+    k_local = torch.arange(r, device=device, dtype=torch.float64).repeat(anchors.numel()) if stratified else None
+    n_len = max_length - 1
+    if stratified and proposal is None and k_local is not None:
+        u_len = (k_local + uniform(0)) / float(r)
+        length = 2 + (u_len * n_len).long().clamp(max=n_len - 1)
+    else:
+        length = 2 + (uniform(0) * n_len).long().clamp(max=n_len - 1)
     from_q = torch.zeros(num, dtype=torch.bool, device=device)
     if proposal is not None:
         proposal = Proposal(length=proposal.length.to(device), action=proposal.action.to(device))
@@ -265,6 +272,12 @@ def sample_wisp_walks(graph: ActionGraph, node_type: torch.Tensor, anchors: torc
     current = anchor.clone()
     for hop in range(1, max_length + 1):  # loop over hops (<= l_max)
         u_action = uniform(1 + 2 * hop)
+        if stratified and proposal is None and k_local is not None:
+            if hop == 1:
+                per_len = max(1, r // n_len)
+                u_action = (torch.remainder(k_local, float(per_len)) + u_action) / float(per_len)
+            else:
+                u_action = torch.remainder(u_action + k_local * 0.6180339887498949, 1.0)
         u_fact = uniform(2 + 2 * hop)
         active = alive & (hop <= length)
         open_, v_action, v_position, v_valid = open_actions(graph, current, nodes[:, :hop])  # |N(a)|
@@ -521,13 +534,14 @@ def build_wisp_path_groups(edge_index: torch.Tensor, edge_type: torch.Tensor,
                            anchors: torch.Tensor, walks_per_anchor: int, max_length: int,
                            seed: int, proposal: Proposal | None = None,
                            graph: ActionGraph | None = None,
-                           merge: str = "sum") -> tuple[FaceGroup, ...]:
+                           merge: str = "sum",
+                           stratified: bool = False) -> tuple[FaceGroup, ...]:
     """One WISP draw (seed `seed`) grouped by length, on the device of `edge_index`. `graph` may be
     passed to reuse the index; otherwise it is cached per graph (card 14)."""
     if graph is None:
         graph = cached_action_graph(edge_index, edge_type, int(node_type.numel()), self_inverse)
     draw = sample_wisp_walks(graph, node_type, anchors, walks_per_anchor, max_length, int(seed),
-                             proposal)
+                             proposal, stratified=stratified)
     return merge_wisp_cells(draw, node_type, edge_index, walks_per_anchor, merge)
 
 
