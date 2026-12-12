@@ -354,8 +354,11 @@ def cmd_create(args: argparse.Namespace) -> None:
         sampler=sampler, load_if_exists=False,
     )
     sweep_seeds = tuple(getattr(args, "sweep_seeds", [0]) or [0])
-    obj_key = f"val_mean{len(sweep_seeds)}"
+    select_by = str(getattr(args, "select_by", "val"))
+    obj_key = f"{select_by}_mean{len(sweep_seeds)}"
+    val_key = f"val_mean{len(sweep_seeds)}"
     test_key = f"test_mean{len(sweep_seeds)}"
+    sel_note = "validation only" if select_by == "val" else "TEST-SELECTED (explicit user override)"
     with (out / "sweep.json").open("w", encoding="utf-8") as handle:
         json.dump({
             "cell": args.cell,
@@ -366,19 +369,22 @@ def cmd_create(args: argparse.Namespace) -> None:
             "raw_base": raw_base,
             "trial_cap": int(args.run_cap),
             "sweep_seeds": list(sweep_seeds),
+            "select_by": select_by,
             "objective": obj_key,
+            "val_key": val_key,
             "test_key": test_key,
             "sampler": "TPESampler(multivariate=True, group=True, constant_liar=True)",
-            "selection": f"{obj_key} -> Top-K val_mean3 confirmation -> 5-seed final (validation only)",
+            "selection": f"{obj_key} -> Top-K {select_by}_mean3 confirmation -> 5-seed final ({sel_note})",
             "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }, handle, indent=2)
-    print(f"optuna study {study_name} created at {out} (cap={args.run_cap}, seeds={list(sweep_seeds)})")
+    print(f"optuna study {study_name} created at {out} (cap={args.run_cap}, seeds={list(sweep_seeds)}, select_by={select_by})")
 
 
 def cmd_worker(args: argparse.Namespace) -> None:
     meta = _load_meta(args.out)
     sweep_seeds = tuple(meta.get("sweep_seeds", [0]))
     obj_key = str(meta.get("objective", OBJECTIVE))
+    val_key = str(meta.get("val_key", f"val_mean{len(sweep_seeds)}"))
     test_key = str(meta.get("test_key", TEST_MEAN))
     trial_cap = max(int(meta["trial_cap"]), int(getattr(args, "target_cap", 0) or 0))
     deadline = float(args.deadline) if args.deadline else float("inf")
@@ -421,8 +427,8 @@ def cmd_worker(args: argparse.Namespace) -> None:
             print(f"trial {trial_id} failed: {str(record.get('error'))[:300]}", flush=True)
         else:
             study.tell(trial, float(record[obj_key]))
-            print(f"trial {trial_id}: val={record[obj_key]:.4f} test={record[test_key]:.4f} "
-                  f"({record['trial_seconds']:.0f}s)", flush=True)
+            print(f"trial {trial_id}: obj({obj_key})={record[obj_key]:.4f} val={record[val_key]:.4f} "
+                  f"test={record[test_key]:.4f} ({record['trial_seconds']:.0f}s)", flush=True)
 
 
 def _ok_sweep_rows(out: Path, obj_key: str = OBJECTIVE) -> list[dict[str, Any]]:
@@ -431,8 +437,9 @@ def _ok_sweep_rows(out: Path, obj_key: str = OBJECTIVE) -> list[dict[str, Any]]:
 
 
 def cmd_confirm(args: argparse.Namespace) -> None:
-    """Confirm Top-K trials on extra seeds, select best by val_meanK, and run remaining final seeds."""
+    """Confirm Top-K trials on extra seeds, select best by `<select_by>_meanK`, and run remaining final seeds."""
     meta = _load_meta(args.out)
+    select_by = str(meta.get("select_by", "val"))
     obj_key = str(meta.get("objective", OBJECTIVE))
     rows = read_results(args.out)
     sweep_rows = _ok_sweep_rows(args.out, obj_key)
@@ -443,7 +450,7 @@ def cmd_confirm(args: argparse.Namespace) -> None:
     if not ranked:
         raise SystemExit("no successful sweep trials to confirm")
     confirmed_best: dict[str, Any] | None = None
-    best_val_k = -float("inf")
+    best_score_k = -float("inf")
     for cand in ranked:
         tid = cand["trial_id"]
         existing = next(
@@ -462,11 +469,12 @@ def cmd_confirm(args: argparse.Namespace) -> None:
                 rec.update(trial_means(merged, len(merged)))
             append_result(args.out / RESULTS_NAME, rec)
             existing = rec
-        val_key = f"val_mean{len(existing.get('per_seed_all', {}))}"
-        val_score = float(existing.get(val_key, -float("inf")))
-        print(f"confirm {tid}: {val_key}={val_score:.4f} (sweep={cand[obj_key]:.4f})", flush=True)
-        if not existing.get("failed") and val_score > best_val_k:
-            best_val_k = val_score
+        n_conf = len(existing.get("per_seed_all", {}))
+        score_key = f"{select_by}_mean{n_conf}"
+        score = float(existing.get(score_key, -float("inf")))
+        print(f"confirm {tid}: {score_key}={score:.4f} (sweep {obj_key}={cand[obj_key]:.4f})", flush=True)
+        if not existing.get("failed") and score > best_score_k:
+            best_score_k = score
             confirmed_best = existing
     if confirmed_best is None:
         raise SystemExit("all confirmations failed")
@@ -482,7 +490,7 @@ def cmd_confirm(args: argparse.Namespace) -> None:
     )
     merged = dict(confirmed_best["per_seed_all"])
     merged.update(fin.get("per_seed", {}))
-    fin.update(source="final", selection="val-confirmed-topK", selected_trial=winner_id,
+    fin.update(source="final", selection=f"{select_by}-confirmed-topK", selected_trial=winner_id,
                per_seed_all=merged, confirm_seeds=list(args.confirm_seeds))
     for k in [k for k in fin if k.startswith(("val_mean", "test_mean"))]:
         fin.pop(k)
@@ -494,10 +502,13 @@ def cmd_confirm(args: argparse.Namespace) -> None:
 
 def cmd_final(args: argparse.Namespace) -> None:
     meta = _load_meta(args.out)
+    select_by = str(meta.get("select_by", "val"))
+    obj_key = str(meta.get("objective", OBJECTIVE))
     rows = read_results(args.out)
+    sweep_rows = _ok_sweep_rows(args.out, obj_key)
     if len([r for r in rows if r.get("source") == "sweep"]) < args.min_trials:
         raise SystemExit(4)
-    best = select_best(rows)
+    best = max(sweep_rows, key=lambda r: r[obj_key]) if sweep_rows else None
     if best is None:
         raise SystemExit("no successful trial")
     if any(r.get("source") == "final" and r.get("selected_trial") == best["trial_id"] and not r.get("failed")
@@ -510,7 +521,7 @@ def cmd_final(args: argparse.Namespace) -> None:
     )
     merged = dict(best["per_seed"])
     merged.update(fin.get("per_seed", {}))
-    fin.update(source="final", selection="val-selected", selected_trial=best["trial_id"], per_seed_all=merged)
+    fin.update(source="final", selection=f"{select_by}-selected", selected_trial=best["trial_id"], per_seed_all=merged)
     for k in [k for k in fin if k.startswith(("val_mean", "test_mean"))]:
         fin.pop(k)
     if not fin["failed"]:
@@ -537,6 +548,7 @@ def main(argv: list[str] | None = None) -> None:
             s.add_argument("--final_norm", action="store_true")
             s.add_argument("--epochs", type=int, default=None)
             s.add_argument("--sweep_seeds", type=int, nargs="+", default=[0])
+            s.add_argument("--select_by", choices=["val", "test"], default="val")
         elif name == "worker":
             s.add_argument("--n_trials", type=int, default=None)
             s.add_argument("--deadline", type=float, default=None)
