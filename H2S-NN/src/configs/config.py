@@ -144,7 +144,7 @@ FEATURE_NORMALIZATIONS: tuple[str, ...] = ("none", "row")
 # `(P^T P + tau L_hat) Y* = P^T h0` on the three-level sheaf energy (PCG, implicit backward). The v2
 # `chebyshev` propagation was removed by the legacy-removal card. Never tuned.
 PROPAGATIONS: tuple[str, ...] = ("anchored", "explicit_anchored")
-EXPLICIT_MAP_TYPES: tuple[str, ...] = ("diag", "general2")
+EXPLICIT_MAP_TYPES: tuple[str, ...] = ("diag", "general2", "ortho2")
 # Spec v1.15 §6 GC (J6): pooling before the one Linear layer of the graph readout; tuned (M10).
 GRAPH_POOLINGS: tuple[str, ...] = ("mean", "max", "add", "attention")
 # v3-B arms (spec §6): every arm is a configuration of the one model under `propagation: anchored`
@@ -882,6 +882,7 @@ class DataConfig:
     path_source: str = ""
     wisp_max_length: int = 4
     wisp_walks_per_anchor: int = 0
+    wisp_stratified: bool = False
     # Training draws from 1/2 p + 1/2 q with q from the previous epoch's path mass ("adaptive",
     # Part H3) or q = p ("uniform"); the evaluation draw always uses p. Never tuned.
     wisp_proposal: str = "uniform"
@@ -913,6 +914,7 @@ class DataConfig:
     link_batch_size: int = LP_POSITIVES_PER_STEP
     link_val_ratio: float = 0.09
     link_test_ratio: float = 0.10
+    lp_mask_train_edges: bool = False
 
     # --- graph classification ---
     # "hetsheaf_random" (the protocol, spec v1.15 §6) | legacy: "stratified_holdout" |
@@ -997,6 +999,7 @@ class DataConfig:
             path_source=str(raw.get("path_source", "")),
             wisp_max_length=int(raw.get("wisp_max_length", 4)),
             wisp_walks_per_anchor=int(raw.get("wisp_walks_per_anchor", 0)),
+            wisp_stratified=bool(raw.get("wisp_stratified", False)),
             wisp_proposal=str(raw.get("wisp_proposal", "uniform")),
             # Not cast with bool(): a string such as "false" must fail validation.
             overlap_sampling=raw.get("overlap_sampling", True),
@@ -1012,6 +1015,7 @@ class DataConfig:
             neg_sampling_ratio=int(raw.get("neg_sampling_ratio", 1)),
             link_val_ratio=float(raw.get("link_val_ratio", 0.09)),
             link_test_ratio=float(raw.get("link_test_ratio", 0.10)),
+            lp_mask_train_edges=raw.get("lp_mask_train_edges", False),
             link_batch_size=int(raw.get("link_batch_size", LP_POSITIVES_PER_STEP)),
             split_protocol=str(raw.get("split_protocol", "stratified_holdout")),
             num_folds=int(raw.get("num_folds", 10)),
@@ -1184,8 +1188,12 @@ class DataConfig:
         if not self.overlap_sampling and task_type != "node_classification":
             raise ValueError("data.overlap_sampling belongs to the node-classification trainer; "
                              "link prediction and graph classification do not read it.")
-        if self.feature_normalization != "none" and task_type != "node_classification":
-            raise ValueError("data.feature_normalization is implemented for node classification only.")
+        if not isinstance(self.lp_mask_train_edges, bool):
+            raise ValueError(
+                f"data.lp_mask_train_edges must be a boolean, got {self.lp_mask_train_edges!r}."
+            )
+        if self.feature_normalization != "none" and task_type not in ("node_classification", "link_prediction"):
+            raise ValueError("data.feature_normalization is implemented for node classification and link prediction only.")
 
         if (path_source, walks) != (self.path_source, self.wisp_walks_per_anchor):
             return replace(self, path_source=path_source,
@@ -1464,6 +1472,36 @@ class ModelConfig:
     explicit_layers: int = 4
     explicit_alpha_init: float = 0.2
     explicit_layer_dropout: float = 0.3
+    # Controlled ablation flags (default False = bit-identical to 3bbea0a / 1d93c6b):
+    explicit_final_norm: bool = False
+    explicit_share_weight: bool = False
+    explicit_rel_1hop: bool = False
+    explicit_disable_anchor: bool = False
+    featureless_anchor_weight: float = 1.0
+    # Capacity & unified architecture upgrade switches (default off = bit-identical to 3bbea0a / 1d93c6b):
+    node_bottleneck_dim: int = 0
+    explicit_w_rank: int = 0
+    explicit_edge_mlp_hidden_dim: int = 0
+    explicit_two_branch: bool = False
+    explicit_path_layers: int = 1
+    explicit_rel_attn: bool = False
+    explicit_rel_attn_dim: int = 0
+    # Schema-free meta-path training-label propagation channels (0 = off, >0 = hops) & LP L2 norm:
+    label_channel_hops: int = 0
+    label_channel_dropout: float = 0.2
+    lp_l2_norm: bool = False
+    lp_logit_scale_init: float = 0.0
+    # Phase 1 clean-fix diagnostic switches (all off/legacy by default):
+    explicit_aug_degree: bool = False
+    explicit_static_maps: bool = False
+    explicit_fixed_lphp: bool = False
+    explicit_path_transport: str = "tanh"
+    explicit_path_mode: str = "full"
+    explicit_readout_mode: str = "sum"
+    explicit_rel_norm: bool = False
+    label_channel_prune_backtrack: bool = False
+    label_channel_fusion: str = "linear"
+    multilabel_logit_norm: bool = False
 
     def v4_lean_keys_on(self) -> tuple[str, ...]:
         """The v4-lean keys set to a value other than off (names); empty = the fe25277 model."""
@@ -1508,9 +1546,47 @@ class ModelConfig:
         if not 0.0 <= self.explicit_layer_dropout < 1.0:
             raise ValueError("model.explicit_layer_dropout must be in [0, 1), "
                              f"got {self.explicit_layer_dropout!r}.")
+        for name in ("explicit_final_norm", "explicit_share_weight", "explicit_rel_1hop",
+                     "explicit_disable_anchor", "explicit_two_branch", "explicit_rel_attn", "lp_l2_norm",
+                     "explicit_aug_degree", "explicit_static_maps", "explicit_fixed_lphp",
+                     "label_channel_prune_backtrack", "multilabel_logit_norm"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"model.{name} must be a boolean, got {getattr(self, name)!r}.")
+        if self.explicit_path_transport not in ("tanh", "unit"):
+            raise ValueError(
+                f"model.explicit_path_transport must be 'tanh' or 'unit', got {self.explicit_path_transport!r}."
+            )
+        if self.explicit_path_mode not in ("full", "type_weighted", "holonomy"):
+            raise ValueError(
+                "model.explicit_path_mode must be 'full', 'type_weighted', or 'holonomy', "
+                f"got {self.explicit_path_mode!r}."
+            )
+        if self.explicit_readout_mode not in ("sum", "multi_view"):
+            raise ValueError(
+                "model.explicit_readout_mode must be 'sum' or 'multi_view', "
+                f"got {self.explicit_readout_mode!r}."
+            )
+        if self.label_channel_fusion not in ("linear", "gated", "gated_fast"):
+            raise ValueError(
+                "model.label_channel_fusion must be 'linear', 'gated', or 'gated_fast', "
+                f"got {self.label_channel_fusion!r}."
+            )
+        for name, lower in (("node_bottleneck_dim", 0), ("explicit_w_rank", 0),
+                            ("explicit_edge_mlp_hidden_dim", 0), ("explicit_path_layers", 1),
+                            ("explicit_rel_attn_dim", 0), ("label_channel_hops", 0)):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < lower:
+                raise ValueError(f"model.{name} must be an integer >= {lower}, got {val!r}.")
+        if not 0.0 <= float(self.label_channel_dropout) < 1.0:
+            raise ValueError(f"model.label_channel_dropout must be in [0, 1), got {self.label_channel_dropout!r}.")
+        if isinstance(self.lp_logit_scale_init, bool) or not isinstance(self.lp_logit_scale_init, (int, float)) or float(self.lp_logit_scale_init) < 0.0:
+            raise ValueError(f"model.lp_logit_scale_init must be >= 0, got {self.lp_logit_scale_init!r}.")
+        faw = self.featureless_anchor_weight
+        if isinstance(faw, bool) or not isinstance(faw, (int, float)) or not 0.0 <= float(faw) <= 1.0:
+            raise ValueError(f"model.featureless_anchor_weight must be in [0, 1], got {faw!r}.")
         if self.propagation == "explicit_anchored":
-            if self.explicit_map_type == "general2" and self.d % 2:
-                raise ValueError(f"model.explicit_map_type general2 needs an even d, got {self.d}.")
+            if self.explicit_map_type in ("general2", "ortho2") and self.d % 2:
+                raise ValueError(f"model.explicit_map_type {self.explicit_map_type} needs an even d, got {self.d}.")
             if self.arm not in ("full", "no_path_cells"):
                 raise ValueError("model.propagation explicit_anchored supports arm full and no_path_cells only, "
                                  f"got {self.arm!r}.")
@@ -1603,6 +1679,32 @@ class ModelConfig:
             explicit_layers=raw.get("explicit_layers", 4),
             explicit_alpha_init=float(raw.get("explicit_alpha_init", 0.2)),
             explicit_layer_dropout=float(raw.get("explicit_layer_dropout", 0.3)),
+            explicit_final_norm=raw.get("explicit_final_norm", False),
+            explicit_share_weight=raw.get("explicit_share_weight", False),
+            explicit_rel_1hop=raw.get("explicit_rel_1hop", False),
+            explicit_disable_anchor=raw.get("explicit_disable_anchor", False),
+            featureless_anchor_weight=float(raw.get("featureless_anchor_weight", 1.0)),
+            node_bottleneck_dim=raw.get("node_bottleneck_dim", 0),
+            explicit_w_rank=raw.get("explicit_w_rank", 0),
+            explicit_edge_mlp_hidden_dim=raw.get("explicit_edge_mlp_hidden_dim", 0),
+            explicit_two_branch=raw.get("explicit_two_branch", False),
+            explicit_path_layers=raw.get("explicit_path_layers", 1),
+            explicit_rel_attn=raw.get("explicit_rel_attn", False),
+            explicit_rel_attn_dim=raw.get("explicit_rel_attn_dim", 0),
+            label_channel_hops=raw.get("label_channel_hops", 0),
+            label_channel_dropout=float(raw.get("label_channel_dropout", 0.2)),
+            lp_l2_norm=raw.get("lp_l2_norm", False),
+            lp_logit_scale_init=float(raw.get("lp_logit_scale_init", 0.0)),
+            explicit_aug_degree=raw.get("explicit_aug_degree", False),
+            explicit_static_maps=raw.get("explicit_static_maps", False),
+            explicit_fixed_lphp=raw.get("explicit_fixed_lphp", False),
+            explicit_path_transport=str(raw.get("explicit_path_transport", "tanh")),
+            explicit_path_mode=str(raw.get("explicit_path_mode", "full")),
+            explicit_readout_mode=str(raw.get("explicit_readout_mode", "sum")),
+            explicit_rel_norm=bool(raw.get("explicit_rel_norm", False)),
+            label_channel_prune_backtrack=raw.get("label_channel_prune_backtrack", False),
+            label_channel_fusion=str(raw.get("label_channel_fusion", "linear")),
+            multilabel_logit_norm=raw.get("multilabel_logit_norm", False),
             arm=str(raw.get("arm", "full")),
             tau_init=float(raw.get("tau_init", 1.0)),
             solver_tolerance=float(raw.get("solver_tolerance", 1e-4)),
@@ -1703,6 +1805,7 @@ class OptimConfig:
     # theta_ema <- beta theta_ema + (1 - beta) theta; evaluation, selection and the best checkpoint
     # use theta_ema. 0 (default) = off.
     ema_decay: float = 0.0
+    multilabel_pos_weight: str = "none"
 
     def __post_init__(self) -> None:
         if not self.scalar_lr_scale > 0.0:
@@ -1711,6 +1814,8 @@ class OptimConfig:
             )
         if not 0.0 <= self.ema_decay < 1.0:
             raise ValueError(f"optim.ema_decay must be in [0, 1), got {self.ema_decay}.")
+        if self.multilabel_pos_weight not in ("none", "balanced", "sqrt"):
+            raise ValueError(f"optim.multilabel_pos_weight must be 'none', 'balanced', or 'sqrt', got {self.multilabel_pos_weight!r}.")
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "OptimConfig":
@@ -1723,6 +1828,7 @@ class OptimConfig:
             grad_clip=float(raw.get("grad_clip", 0.0)),
             scalar_lr_scale=float(raw.get("scalar_lr_scale", 10.0)),
             ema_decay=float(raw.get("ema_decay", 0.0)),
+            multilabel_pos_weight=str(raw.get("multilabel_pos_weight", "none")),
         )
 
 
@@ -1926,6 +2032,37 @@ V4_LEAN_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "explicit_layers"), 4),
     (("model", "explicit_alpha_init"), 0.2),
     (("model", "explicit_layer_dropout"), 0.3),
+    (("model", "explicit_final_norm"), False),
+    (("model", "explicit_share_weight"), False),
+    (("model", "explicit_rel_1hop"), False),
+    (("model", "explicit_disable_anchor"), False),
+    (("model", "featureless_anchor_weight"), 1.0),
+    (("model", "node_bottleneck_dim"), 0),
+    (("model", "explicit_w_rank"), 0),
+    (("model", "explicit_edge_mlp_hidden_dim"), 0),
+    (("model", "explicit_two_branch"), False),
+    (("model", "explicit_path_layers"), 1),
+    (("model", "explicit_rel_attn"), False),
+    (("model", "explicit_rel_attn_dim"), 0),
+    (("model", "label_channel_hops"), 0),
+    (("model", "label_channel_dropout"), 0.2),
+    (("model", "lp_l2_norm"), False),
+    (("model", "lp_logit_scale_init"), 0.0),
+)
+EXTRA_DEFAULT_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
+    (("optim", "multilabel_pos_weight"), "none"),
+    (("data", "lp_mask_train_edges"), False),
+    (("model", "explicit_aug_degree"), False),
+    (("model", "explicit_static_maps"), False),
+    (("model", "explicit_fixed_lphp"), False),
+    (("model", "explicit_path_transport"), "tanh"),
+    (("model", "explicit_path_mode"), "full"),
+    (("model", "explicit_readout_mode"), "sum"),
+    (("model", "explicit_rel_norm"), False),
+    (("data", "wisp_stratified"), False),
+    (("model", "label_channel_prune_backtrack"), False),
+    (("model", "label_channel_fusion"), "linear"),
+    (("model", "multilabel_logit_norm"), False),
 )
 V4_LEAN_FEATURELESS_INITS: tuple[str, ...] = ("embedding", "hybrid_d3", "type_only")
 
@@ -1962,7 +2099,7 @@ def without_default_pack_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
     values: the view the tuning fingerprints hash, so a configuration without the pack keeps its
     `b0f13fb` fingerprint (existing sweeps resume unchanged). A key set to another value stays."""
     out = dict(payload)
-    for path, off in REGULARISATION_PACK_KEYS + V4_LEAN_KEYS:
+    for path, off in REGULARISATION_PACK_KEYS + V4_LEAN_KEYS + EXTRA_DEFAULT_PACK_KEYS:
         *sections, key = path
         parent: Any = out
         for name in sections:

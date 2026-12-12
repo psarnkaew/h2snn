@@ -89,6 +89,12 @@ def build_scheduler(
         return None
     if cfg.optim.scheduler == "cosine":
         return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
+    if cfg.optim.scheduler == "cosine_restarts":
+        return torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            optimizer,
+            T_0=max(10, cfg.epochs // 5),
+            T_mult=2,
+        )
     if cfg.optim.scheduler == "step":
         return torch.optim.lr_scheduler.StepLR(optimizer, step_size=max(1, cfg.epochs // 4), gamma=0.5)
     if cfg.optim.scheduler == "reduce_on_plateau":
@@ -96,7 +102,7 @@ def build_scheduler(
             optimizer,
             mode="min",
             factor=0.5,
-            patience=max(5, cfg.epochs // 20),
+            patience=max(5, cfg.epochs // 35),
         )
     raise ValueError(f"Unsupported scheduler '{cfg.optim.scheduler}'.")
 

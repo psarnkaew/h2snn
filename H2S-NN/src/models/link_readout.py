@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import math
+
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
@@ -31,6 +34,8 @@ class LinkPredictionReadout(nn.Module):
         num_relations: int = 1,
         input_dim: int | None = None,
         shared_head: bool = False,
+        l2_norm: bool = False,
+        logit_scale_init: float = 0.0,
     ) -> None:
         """`input_dim` is the representation width the model passes: `d` for `x*` (spec 1.25 Z3),
         `2d` for `[x*, h0]` under `ablation.ego_head`, `d` under the `h0_only_readout` ablation
@@ -44,6 +49,12 @@ class LinkPredictionReadout(nn.Module):
         super().__init__()
         self.decoder_type = decoder_type
         self.shared_head = shared_head
+        self.l2_norm = bool(l2_norm)
+        self.log_logit_scale: nn.Parameter | None = (
+            nn.Parameter(torch.tensor(math.log(float(logit_scale_init))))
+            if float(logit_scale_init) > 0.0 else None
+        )
+        self.last_logit_stats: dict[str, float] = {}
         if shared_head:
             if input_dim is not None and input_dim != d:
                 raise ValueError(f"lp_shared_head needs input_dim == d ({d}), got {input_dim}.")
@@ -76,13 +87,29 @@ class LinkPredictionReadout(nn.Module):
         endpoint_state = self.endpoint_projection(node_representation)
         src = endpoint_state[edge_label_index[0]]
         dst = endpoint_state[edge_label_index[1]]
+        if self.l2_norm:
+            src = F.normalize(src, p=2, dim=-1)
+            dst = F.normalize(dst, p=2, dim=-1)
 
         if self.decoder_type == "dot":
-            return (src * dst).sum(dim=-1)
-        if self.decoder_type == "distmult":
+            logits = (src * dst).sum(dim=-1)
+        elif self.decoder_type == "distmult":
             if edge_relation is None:
                 edge_relation = edge_label_index.new_zeros(edge_label_index.size(1))
             relation_matrices = self.relation_matrices[edge_relation]  # [E, d, d]
             transformed = torch.bmm(src.unsqueeze(1), relation_matrices).squeeze(1)
-            return (transformed * dst).sum(dim=-1)
-        raise ValueError(f"Unsupported decoder_type '{self.decoder_type}'.")
+            logits = (transformed * dst).sum(dim=-1)
+        else:
+            raise ValueError(f"Unsupported decoder_type '{decoder_type}'.")
+        if self.log_logit_scale is not None:
+            logits = logits * torch.exp(self.log_logit_scale)
+        with torch.no_grad():
+            if logits.numel() > 0:
+                self.last_logit_stats = {
+                    "logit_mean": float(logits.mean()),
+                    "logit_std": float(logits.std(unbiased=False)),
+                    "logit_abs_max": float(logits.abs().max()),
+                }
+                if self.log_logit_scale is not None:
+                    self.last_logit_stats["lp_logit_scale"] = float(torch.exp(self.log_logit_scale))
+        return logits

@@ -97,6 +97,12 @@ class Trainer:
         self.label_reuse = bool(getattr(getattr(cfg, "model", None), "use_label_reuse", False))
         self.label_mask_rate = float(getattr(getattr(cfg, "model", None), "label_mask_rate", 0.5))
         self._label_rows: torch.Tensor | None = None
+        self.label_channel_hops = int(getattr(getattr(cfg, "model", None), "label_channel_hops", 0))
+        self.label_channel_prune_backtrack = bool(
+            getattr(getattr(cfg, "model", None), "label_channel_prune_backtrack", False)
+        )
+        self.multilabel_pos_weight = str(getattr(getattr(cfg, "optim", None), "multilabel_pos_weight", "none"))
+        self._pos_weight: torch.Tensor | None = None
 
     def _draw_proposal(self, data: PreparedH2SData):
         """The adaptive proposal for the next training draw, or None (q = p). Main thread only:
@@ -184,6 +190,23 @@ class Trainer:
                                           prepared_data.is_multilabel)
             prepared_data = replace(prepared_data, label_input=label_input_rows(
                 self._label_rows, prepared_data.target_train_mask))
+        if self.label_channel_hops > 0:
+            if data.global_node_id is not None or data.scope_index is not None:
+                raise ValueError("model.label_channel_hops is full-batch only.")
+            from src.data.label_channels import compute_label_channels
+
+            lc = compute_label_channels(
+                data, self.label_channel_hops, device=self.device,
+                prune_backtrack=self.label_channel_prune_backtrack,
+            )
+            prepared_data = replace(prepared_data, label_channels=lc)
+        self._pos_weight = None
+        if getattr(prepared_data, "is_multilabel", False) and self.multilabel_pos_weight != "none":
+            y_tr = prepared_data.target_y[prepared_data.target_train_mask].float()
+            pos = y_tr.sum(dim=0).clamp_min(1.0)
+            neg = (y_tr.size(0) - y_tr.sum(dim=0)).clamp_min(1.0)
+            ratio = neg / pos
+            self._pos_weight = torch.sqrt(ratio) if self.multilabel_pos_weight == "sqrt" else ratio
         if getattr(data, "fact_layer", None) is not None:
             self.logger.info("fact layer: %s", data.fact_layer.summary())
         if self.eval_draws > 1:  # card 23 C4
@@ -421,6 +444,7 @@ class Trainer:
             classification_loss = nn.functional.binary_cross_entropy_with_logits(
                 logits,
                 labels.float(),
+                pos_weight=self._pos_weight,
             )
         else:
             classification_loss = self.criterion(logits, labels)

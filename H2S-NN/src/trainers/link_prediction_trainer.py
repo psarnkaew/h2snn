@@ -177,6 +177,49 @@ class LinkPredictionTrainer:
 
         return hgb_epoch_train_negatives(data, epoch)
 
+    def _mask_batch_edges(
+        self,
+        data: PreparedLinkPredData,
+        pos_edge_index: torch.Tensor,
+    ) -> PreparedLinkPredData:
+        """Hide the batch's positive target pairs from the message graph and WISP cells during training."""
+        from dataclasses import replace
+
+        if pos_edge_index.numel() == 0 or data.edge_index.numel() == 0:
+            return data
+        n = int(data.num_nodes)
+        u_all, v_all = data.edge_index[0], data.edge_index[1]
+        edge_keys = torch.minimum(u_all, v_all).long() * n + torch.maximum(u_all, v_all).long()
+        pu, pv = pos_edge_index[0], pos_edge_index[1]
+        pos_keys = torch.minimum(pu, pv).long() * n + torch.maximum(pu, pv).long()
+        keep = ~torch.isin(edge_keys, pos_keys)
+        if bool(keep.all()):
+            return data
+        new_eid = torch.cumsum(keep.long(), dim=0) - 1
+        new_groups = []
+        for g in data.face_groups:
+            if g.num_faces == 0:
+                new_groups.append(g)
+                continue
+            fkeep = keep[g.face_edge_index].all(dim=1)
+            new_groups.append(
+                replace(
+                    g,
+                    face_node_index=g.face_node_index[fkeep],
+                    face_edge_index=new_eid[g.face_edge_index[fkeep]],
+                    relation_index=(None if g.relation_index is None else g.relation_index[fkeep]),
+                    face_edge_sign=(None if g.face_edge_sign is None else g.face_edge_sign[fkeep]),
+                    path_weight=(None if g.path_weight is None else g.path_weight[fkeep]),
+                    signature_index=(None if g.signature_index is None else g.signature_index[fkeep]),
+                )
+            )
+        return replace(
+            data,
+            edge_index=data.edge_index[:, keep],
+            edge_type=data.edge_type[keep],
+            face_groups=tuple(new_groups),
+        )
+
     def _compute(
         self,
         data: PreparedLinkPredData,
@@ -248,9 +291,10 @@ class LinkPredictionTrainer:
         for step in range(num_batches):
             p = pos_order[step * batch:(step + 1) * batch]
             n = neg_order[step * batch * ratio:(step + 1) * batch * ratio]
+            step_data = self._mask_batch_edges(data, pos_edge_index[:, p]) if self.cfg.data.lp_mask_train_edges else data
             self.optimizer.zero_grad()
             loss, step_metrics, pos_scores, neg_scores = self._compute(
-                data, pos_edge_index[:, p], neg_edge_index[:, n], pos_edge_relation[p],
+                step_data, pos_edge_index[:, p], neg_edge_index[:, n], pos_edge_relation[p],
                 neg_edge_relation[n], epoch)
             check_finite_loss(loss, epoch)  # spec v1.16 K5
             loss.backward()

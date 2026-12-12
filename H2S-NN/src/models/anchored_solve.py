@@ -229,26 +229,35 @@ def pcg(
 
 
 class AnchoredSystem:
-    """`M = P^T P + tau L_hat` on the operator's stacked state, its right-hand side and Jacobi."""
+    """`M = A + tau L_hat` on the operator's stacked state (`A = diag(anchor_weights)`, default `I`),
+    its right-hand side `A h0` and Jacobi."""
 
-    def __init__(self, operator: AnchoredOperator, tau: torch.Tensor) -> None:
+    def __init__(self, operator: AnchoredOperator, tau: torch.Tensor,
+                 anchor_weights: torch.Tensor | None = None) -> None:
         self.operator = operator
         self.tau = tau
         self.num_nodes = operator.num_nodes
+        self.anchor_weights = anchor_weights
 
     def apply(self, y: torch.Tensor) -> torch.Tensor:
         out = self.tau * self.operator.apply_normalized(y)
         out = out.clone()
-        out[:self.num_nodes] += y[:self.num_nodes]
+        if self.anchor_weights is None:
+            out[:self.num_nodes] += y[:self.num_nodes]
+        else:
+            out[:self.num_nodes] += self.anchor_weights.unsqueeze(-1) * y[:self.num_nodes]
         return out
 
     def right_hand_side(self, h0: torch.Tensor) -> torch.Tensor:
         b = h0.new_zeros((self.operator.layout.rows, h0.size(-1)))  # type: ignore[attr-defined]
-        b[:self.num_nodes] = h0
+        if self.anchor_weights is None:
+            b[:self.num_nodes] = h0
+        else:
+            b[:self.num_nodes] = self.anchor_weights.unsqueeze(-1) * h0
         return b
 
     def jacobi_inverse(self) -> torch.Tensor:
-        """`J^{-1}` per row: `1 / (1 + tau d_v)` on nodes, `1 / (tau d)` elsewhere, with `d` the
+        """`J^{-1}` per row: `1 / (a_v + tau d_v)` on nodes, `1 / (tau d)` elsewhere, with `d` the
         scalar diagonal of the (reduced) `L_hat` (1 for the full-state operator)."""
         rows = self.operator.layout.rows  # type: ignore[attr-defined]
         diag = getattr(self.operator, "diagonal_scalars", None)
@@ -258,7 +267,10 @@ class AnchoredSystem:
             scalars = diag()
         values = self.tau * scalars
         values = values.clone()
-        values[:self.num_nodes] += 1.0
+        if self.anchor_weights is None:
+            values[:self.num_nodes] += 1.0
+        else:
+            values[:self.num_nodes] += self.anchor_weights
         # a row with d = 0 (isolated node: 1 + 0; a cell never has d = 0) stays finite
         return 1.0 / values
 
@@ -293,10 +305,11 @@ class AnchoredSolve(torch.autograd.Function):
     def forward(ctx, build: Callable[..., AnchoredOperator], h0: torch.Tensor,  # type: ignore[override]
                 theta_tau: torch.Tensor, y0: torch.Tensor | None, tolerance: float,
                 max_iterations: int, stats: SolveStats, scope_rows: torch.Tensor | None,
-                num_scopes: int, *params: torch.Tensor) -> torch.Tensor:
+                num_scopes: int, anchor_weights: torch.Tensor | None,
+                *params: torch.Tensor) -> torch.Tensor:
         operator = build(*params)
         tau = torch.exp(theta_tau)
-        system = AnchoredSystem(operator, tau)
+        system = AnchoredSystem(operator, tau, anchor_weights=anchor_weights)
         y, iterations, converged, residual = solve_anchored(
             system, h0, y0, tolerance, max_iterations, scope_rows, num_scopes, strict=True)
         stats.forward_iterations = int(iterations.max())
@@ -311,6 +324,7 @@ class AnchoredSolve(torch.autograd.Function):
         ctx.max_iterations = max_iterations
         ctx.scope_rows = scope_rows
         ctx.num_scopes = num_scopes
+        ctx.anchor_weights = anchor_weights
         ctx.num_params = len(params)
         ctx.save_for_backward(h0, theta_tau, y, *params)
         return y
@@ -322,7 +336,7 @@ class AnchoredSolve(torch.autograd.Function):
         with torch.no_grad():
             operator = ctx.build(*params)
             tau = torch.exp(theta_tau)
-            system = AnchoredSystem(operator, tau)
+            system = AnchoredSystem(operator, tau, anchor_weights=ctx.anchor_weights)
             lam, iterations, converged, residual = pcg(
                 system.apply, grad_y, torch.zeros_like(grad_y), system.jacobi_inverse(),
                 ctx.tolerance, ctx.max_iterations, ctx.scope_rows, ctx.num_scopes)
@@ -336,10 +350,14 @@ class AnchoredSolve(torch.autograd.Function):
                     f"backward PCG reached T_max = {ctx.max_iterations}; worst relative residual "
                     f"{float(residual.max()):.3e}.")
         needs = ctx.needs_input_grad
-        grad_h0 = lam[:operator.num_nodes] if needs[1] else None
+        if needs[1]:
+            lam_nodes = lam[:operator.num_nodes]
+            grad_h0 = lam_nodes if ctx.anchor_weights is None else ctx.anchor_weights.unsqueeze(-1) * lam_nodes
+        else:
+            grad_h0 = None
         grad_theta = None
         grad_params: list[torch.Tensor | None] = [None] * ctx.num_params
-        wanted = [needs[9 + i] for i in range(ctx.num_params)]
+        wanted = [needs[10 + i] for i in range(ctx.num_params)]
         if needs[2] or any(wanted):
             with torch.enable_grad():
                 theta_g = theta_tau.detach().requires_grad_(bool(needs[2]))
@@ -357,17 +375,17 @@ class AnchoredSolve(torch.autograd.Function):
                     g = grads[index]
                     index += 1
                     grad_params[i] = None if g is None else -g
-        return (None, grad_h0, grad_theta, None, None, None, None, None, None, *grad_params)
+        return (None, grad_h0, grad_theta, None, None, None, None, None, None, None, *grad_params)
 
 
 def anchored_solve(build: Callable[..., AnchoredOperator], h0: torch.Tensor,
                    theta_tau: torch.Tensor, params: tuple[torch.Tensor, ...],
                    tolerance: float, max_iterations: int, stats: SolveStats,
                    y0: torch.Tensor | None = None, scope_rows: torch.Tensor | None = None,
-                   num_scopes: int = 1) -> torch.Tensor:
+                   num_scopes: int = 1, anchor_weights: torch.Tensor | None = None) -> torch.Tensor:
     """Convenience wrapper around `AnchoredSolve.apply` (keyword arguments)."""
     return AnchoredSolve.apply(build, h0, theta_tau, y0, tolerance, max_iterations, stats,
-                               scope_rows, num_scopes, *params)
+                               scope_rows, num_scopes, anchor_weights, *params)
 
 
 __all__ = ["AnchoredSolve", "AnchoredSystem", "LogWeightRangeStopError", "NonFiniteLogWeightError",

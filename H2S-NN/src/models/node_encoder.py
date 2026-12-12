@@ -47,6 +47,7 @@ class TypeSpecificNodeEncoder(nn.Module):
         emb_dropout: float = 0.0,
         label_dim: int = 0,
         label_dropout: float = 0.0,
+        bottleneck_dim: int = 0,
     ) -> None:
         super().__init__()
         if featureless_init not in ("embedding", "hybrid_d3", "type_only"):
@@ -82,9 +83,24 @@ class TypeSpecificNodeEncoder(nn.Module):
                     "type_num_nodes and type_offsets must have one entry per node type."
                 )
 
+        if isinstance(bottleneck_dim, bool) or not isinstance(bottleneck_dim, int) or bottleneck_dim < 0:
+            raise ValueError(f"bottleneck_dim must be an integer >= 0, got {bottleneck_dim!r}.")
+        self.bottleneck_dim = int(bottleneck_dim)
         self.type_input_dims = tuple(int(dim) for dim in type_input_dims)
         # Only consulted for the attribute-less branch; zeros keep the tuples aligned.
         self.type_offsets = tuple(int(offset) for offset in (type_offsets or (0,) * num_node_types))
+
+        def _linear_proj(in_dim: int) -> nn.Sequential:
+            if self.bottleneck_dim > 0 and self.bottleneck_dim < in_dim:
+                return nn.Sequential(
+                    nn.Linear(in_dim, self.bottleneck_dim, bias=False),
+                    nn.Linear(self.bottleneck_dim, hidden_dim),
+                    nn.LayerNorm(hidden_dim),
+                )
+            return nn.Sequential(
+                nn.Linear(in_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+            )
 
         # ModuleList entries are positional, so every type occupies a slot in both lists
         # and exactly one of the two is populated. `None` marks the branch not taken.
@@ -93,12 +109,7 @@ class TypeSpecificNodeEncoder(nn.Module):
         for node_type_id in range(num_node_types):
             type_dim = self.type_input_dims[node_type_id]
             if type_dim > 0:
-                self.encoders.append(
-                    nn.Sequential(
-                        nn.Linear(type_dim, hidden_dim),
-                        nn.LayerNorm(hidden_dim),
-                    )
-                )
+                self.encoders.append(_linear_proj(type_dim))
                 self.identity_embeddings.append(nn.Identity())
             else:
                 num_nodes = int((type_num_nodes or ())[node_type_id])
@@ -106,15 +117,25 @@ class TypeSpecificNodeEncoder(nn.Module):
                 # LayerNorm here as well, so every type's stalk reaches the restriction
                 # maps on the same scale. Without it a free embedding could drift away
                 # from the normalised featured types during training.
-                self.identity_embeddings.append(
-                    nn.Identity() if featureless_init == "type_only" else nn.Sequential(
-                        nn.Embedding(num_nodes, hidden_dim),
-                        nn.LayerNorm(hidden_dim),
+                if featureless_init == "type_only":
+                    self.identity_embeddings.append(nn.Identity())
+                elif self.bottleneck_dim > 0:
+                    self.identity_embeddings.append(
+                        nn.Sequential(
+                            nn.Embedding(num_nodes, self.bottleneck_dim),
+                            nn.Linear(self.bottleneck_dim, hidden_dim),
+                            nn.LayerNorm(hidden_dim),
+                        )
                     )
-                )
+                else:
+                    self.identity_embeddings.append(
+                        nn.Sequential(
+                            nn.Embedding(num_nodes, hidden_dim),
+                            nn.LayerNorm(hidden_dim),
+                        )
+                    )
                 if featureless_init == "hybrid_d3":  # v4-lean D: the D3 branch beside the embedding
-                    self.encoders[-1] = nn.Sequential(nn.Linear(structural_dim, hidden_dim),
-                                                      nn.LayerNorm(hidden_dim))
+                    self.encoders[-1] = _linear_proj(structural_dim)
 
         self.type_embeddings = nn.Embedding(num_node_types, hidden_dim)
         self.activation = nn.GELU()

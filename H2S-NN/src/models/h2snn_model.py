@@ -115,6 +115,8 @@ class ModelDims(NamedTuple):
     # read a per-cell action embedding (relation embedding + one-hot hop direction -1/0/+1) of
     # width d_r + 3 per hop; False = one relation token per group (schema and DFS builders).
     path_actions: bool = False
+    # Number of meta-path training-label channels `[N_target, num_label_channels * num_classes]`.
+    num_label_channels: int = 0
 
     @classmethod
     def from_prepared_data(cls, data: PreparedH2SData) -> "ModelDims":
@@ -408,6 +410,36 @@ def multiscale_representation(x_star: torch.Tensor, h0: torch.Tensor, tau: torch
     return alpha_low * x_star + alpha_high * ((h0 - x_star) / tau_safe)
 
 
+class _GatedLabelChannelHead(nn.Module):
+    """Per-channel LayerNorm + node-conditioned sigmoid channel gate + zero-init linear projection."""
+
+    def __init__(self, num_channels: int, num_classes: int, node_dim: int,
+                 fast_init: bool = False) -> None:
+        super().__init__()
+        self.num_channels = int(num_channels)
+        self.num_classes = int(num_classes)
+        self.channel_logits = nn.Parameter(torch.zeros(self.num_channels))
+        self.node_gate = nn.Linear(node_dim, self.num_channels)
+        nn.init.zeros_(self.node_gate.weight)
+        nn.init.zeros_(self.node_gate.bias)
+        self.out = nn.Linear(self.num_channels * self.num_classes, self.num_classes)
+        if fast_init:
+            nn.init.normal_(self.out.weight, mean=0.0, std=0.05)
+        else:
+            nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, lc: torch.Tensor, rep: torch.Tensor, dropout_p: float = 0.0) -> torch.Tensor:
+        n = lc.size(0)
+        lc_3d = torch.nn.functional.layer_norm(
+            lc.view(n, self.num_channels, self.num_classes), (self.num_classes,)
+        )
+        if dropout_p > 0.0:
+            lc_3d = torch.nn.functional.dropout(lc_3d, p=dropout_p, training=self.training)
+        gate = torch.sigmoid(self.channel_logits.unsqueeze(0) + self.node_gate(rep.detach()))
+        return self.out((gate.unsqueeze(-1) * lc_3d).reshape(n, -1))
+
+
 class H2SNN(nn.Module):
     def __init__(self, config: TrainConfig, dims: ModelDims) -> None:
         super().__init__()
@@ -440,6 +472,10 @@ class H2SNN(nn.Module):
         # node-classification label input.
         self.num_relations = dims.num_relations
         self.num_node_types = dims.num_node_types
+        self.featureless_type_ids = tuple(
+            i for i, d_in in enumerate(dims.type_input_dims or ()) if d_in == 0
+        )
+        self.featureless_anchor_weight = float(model_config.featureless_anchor_weight)
         self.hybrid = model_config.featureless_init == "hybrid_d3"
         self.label_reuse = (model_config.use_label_reuse
                             and config.data.task_type == "node_classification")
@@ -468,6 +504,7 @@ class H2SNN(nn.Module):
                 emb_dropout=model_config.emb_dropout,
                 label_dropout=model_config.label_dropout,
                 label_dim=dims.num_classes if self.label_reuse else 0,
+                bottleneck_dim=model_config.node_bottleneck_dim,
             )
         self.relation_embedding = nn.Embedding(dims.num_relations, model_config.d_r)
         # rho(r) = r relations of the data's fact layer (the GC path builder needs them).
@@ -540,7 +577,26 @@ class H2SNN(nn.Module):
             self.explicit_encoder = ExplicitPathSheafEncoder(
                 d=d, d_r=model_config.d_r, layers=model_config.explicit_layers,
                 map_type=model_config.explicit_map_type, alpha_init=model_config.explicit_alpha_init,
-                dropout=model_config.explicit_layer_dropout, checkpointing=model_config.checkpointing)
+                dropout=model_config.explicit_layer_dropout, checkpointing=model_config.checkpointing,
+                final_norm=model_config.explicit_final_norm,
+                share_weight=model_config.explicit_share_weight,
+                rel_1hop=model_config.explicit_rel_1hop,
+                num_relations=dims.num_relations,
+                disable_anchor=model_config.explicit_disable_anchor,
+                w_rank=model_config.explicit_w_rank,
+                edge_mlp_hidden_dim=model_config.explicit_edge_mlp_hidden_dim,
+                two_branch=model_config.explicit_two_branch,
+                path_layers=model_config.explicit_path_layers,
+                rel_attn=model_config.explicit_rel_attn,
+                rel_attn_dim=model_config.explicit_rel_attn_dim,
+                aug_degree=model_config.explicit_aug_degree,
+                static_maps=model_config.explicit_static_maps,
+                fixed_lphp=model_config.explicit_fixed_lphp,
+                path_transport=model_config.explicit_path_transport,
+                path_mode=model_config.explicit_path_mode,
+                num_node_types=dims.num_node_types,
+                readout_mode=model_config.explicit_readout_mode,
+                rel_norm=model_config.explicit_rel_norm)
             self.explicit_path_dropout = nn.Dropout(model_config.explicit_layer_dropout)
             # M4: softplus base gate starts at 1.0 (not sigmoid(-0.693)=0.33), plus zero-init
             # per-channel modulator 2*sigmoid(U h_f + b)_c starting at 1.0 (in base-LR + WD group).
@@ -571,6 +627,8 @@ class H2SNN(nn.Module):
                 decoder_type=config.data.decoder_type,
                 num_relations=dims.num_target_relations,
                 shared_head=model_config.lp_shared_head,
+                l2_norm=model_config.lp_l2_norm,
+                logit_scale_init=model_config.lp_logit_scale_init,
             )
         elif self.task_type == _GRAPH_CLASSIFICATION:
             self.graph_readout = GraphReadout(
@@ -586,6 +644,22 @@ class H2SNN(nn.Module):
                 nn.Dropout(model_config.classifier_dropout),
                 nn.Linear(nc_hidden, dims.num_classes),
             )
+        self.label_channel_dropout = float(model_config.label_channel_dropout)
+        self.label_channel_fusion = str(model_config.label_channel_fusion)
+        self.multilabel_logit_norm = bool(model_config.multilabel_logit_norm)
+        self.label_channel_head: nn.Module | None = None
+        if dims.num_label_channels > 0 and self.readout is not None:
+            if self.label_channel_fusion in ("gated", "gated_fast"):
+                self.label_channel_head = _GatedLabelChannelHead(
+                    dims.num_label_channels, dims.num_classes, representation_dim,
+                    fast_init=(self.label_channel_fusion == "gated_fast"),
+                )
+            else:
+                self.label_channel_head = nn.Linear(
+                    dims.num_label_channels * dims.num_classes, dims.num_classes
+                )
+                nn.init.zeros_(self.label_channel_head.weight)
+                nn.init.zeros_(self.label_channel_head.bias)
         # v4-lean C: the signed low / high readout weights (own optimizer group, no weight decay).
         self.alpha_low: nn.Parameter | None = None
         self.alpha_high: nn.Parameter | None = None
@@ -686,6 +760,8 @@ class H2SNN(nn.Module):
                 scalars["tau"] = float(tau)
                 scalars.update(self.last_solver_stats)
         scalars.update(self.last_path_stats)      # log w_f of the last forward (Part H)
+        if self.link_readout is not None and getattr(self.link_readout, "last_logit_stats", None):
+            scalars.update(self.link_readout.last_logit_stats)
         return scalars
 
     @property
@@ -708,6 +784,10 @@ class H2SNN(nn.Module):
             scalars.append(self.path_log_weight)
         if self.explicit_encoder is not None:  # alpha, eta_t, gamma_t, the layer weights (v5)
             scalars.extend(self.explicit_encoder.scalar_parameters())
+        if self.link_readout is not None and self.link_readout.log_logit_scale is not None:
+            scalars.append(self.link_readout.log_logit_scale)
+        if isinstance(self.label_channel_head, _GatedLabelChannelHead):
+            scalars.append(self.label_channel_head.channel_logits)
         return scalars
 
     def alpha_parameters(self) -> list[nn.Parameter]:
@@ -846,19 +926,51 @@ class H2SNN(nn.Module):
             if self.hybrid:
                 self.set_structural_graph(edge_index, edge_type, node_type)
         h0 = self.encode_nodes(x, node_type, global_node_id, label_full=label_full)
+        fl_mask: torch.Tensor | None = None
+        if self.featureless_type_ids:
+            fl_mask = torch.zeros(num_nodes, dtype=torch.bool, device=h0.device)
+            for tid in self.featureless_type_ids:
+                fl_mask |= (node_type == tid)
         if self.h0_only:
             return EncodedState(h0=h0, x_star=h0, representation=h0, operator=None)
         if self.explicit:
             # M5: supports both full-batch and disjoint minibatch local scopes (`encode_nodes` above
             # already maps `global_node_id`, and each scope in a batch is a disjoint subgraph).
-            z = self._encode_explicit(h0, edge_index, edge_type, face_groups, num_nodes)
+            z = self._encode_explicit(h0, edge_index, edge_type, face_groups, num_nodes,
+                                      node_type=node_type)
+            self._record_type_spread(z, fl_mask)
             return EncodedState(h0=h0, x_star=z, representation=z, operator=None)
-        return self._encode_anchored(h0, edge_index, edge_type, face_groups, num_nodes, epoch,
-                                     scope_index, global_node_id)
+        anchor_weights: torch.Tensor | None = None
+        if self.featureless_anchor_weight != 1.0 and fl_mask is not None and bool(fl_mask.any()):
+            anchor_weights = torch.where(
+                fl_mask,
+                h0.new_full((num_nodes,), self.featureless_anchor_weight),
+                h0.new_ones((num_nodes,)),
+            )
+        state = self._encode_anchored(h0, edge_index, edge_type, face_groups, num_nodes, epoch,
+                                      scope_index, global_node_id, anchor_weights=anchor_weights)
+        self._record_type_spread(state.representation, fl_mask)
+        return state
+
+    def _record_type_spread(self, rep: torch.Tensor, fl_mask: torch.Tensor | None) -> None:
+        if fl_mask is None or not bool(fl_mask.any()):
+            return
+        with torch.no_grad():
+            fl_rep = rep[fl_mask]
+            self.last_path_stats["featureless_emb_spread"] = float(
+                fl_rep.std(dim=0, unbiased=False).pow(2).sum().sqrt()
+            )
+            ft_mask = ~fl_mask
+            if bool(ft_mask.any()):
+                ft_rep = rep[ft_mask]
+                self.last_path_stats["featured_emb_spread"] = float(
+                    ft_rep.std(dim=0, unbiased=False).pow(2).sum().sqrt()
+                )
 
     # ------------------------------------------------------------------ v5 explicit encoder
     def _encode_explicit(self, h0: torch.Tensor, edge_index: torch.Tensor, edge_type: torch.Tensor,
-                         face_groups: tuple[FaceGroup, ...], num_nodes: int) -> torch.Tensor:
+                         face_groups: tuple[FaceGroup, ...], num_nodes: int,
+                         node_type: torch.Tensor | None = None) -> torch.Tensor:
         """`Z` of the explicit multi-layer path-sheaf encoder. M4 channel-wise non-vanishing face
         weights `w_{f,c} = m_f * clamp(softplus(g_scalar(h_f)), max=10) * 2*sigmoid(U h_f + b)_c`
         of shape `[P, K]`; none under arm `no_path_cells`."""
@@ -898,7 +1010,7 @@ class H2SNN(nn.Module):
         if self.self_inverse_relations:
             self_inverse[list(self.self_inverse_relations)] = True
         z = self.explicit_encoder(h0, edge_index, rel, self_inverse[edge_type], groups, weights,
-                                  num_nodes)
+                                  num_nodes, edge_type=edge_type, node_type=node_type)
         stats.update(self.explicit_encoder.last_diag_stats)
         self.last_path_stats = stats
         return z
@@ -941,7 +1053,8 @@ class H2SNN(nn.Module):
                          edge_type: torch.Tensor, face_groups: tuple[FaceGroup, ...],
                          num_nodes: int, epoch: int,
                          scope_index: ScopeIndex | None = None,
-                         global_node_id: torch.Tensor | None = None) -> EncodedState:
+                         global_node_id: torch.Tensor | None = None,
+                         anchor_weights: torch.Tensor | None = None) -> EncodedState:
         """`Y* = argmin 1/2||x - h0||^2 + tau/2 Y^T L_hat Y` on the three-level energy (R13):
         geometry once from `h0`, cell weights from g, then `AnchoredSolve` on the eliminated
         operator (fact states only on `E_shared`; `hub_A`: none). Arms: see `model.arm`."""
@@ -1057,7 +1170,8 @@ class H2SNN(nn.Module):
         stats = SolveStats()
         try:
             y_star = anchored_solve(build, h0, self.theta_tau, params, tolerance, max_iterations,
-                                    stats, y0=y0, scope_rows=scope_rows, num_scopes=num_scopes)
+                                    stats, y0=y0, scope_rows=scope_rows, num_scopes=num_scopes,
+                                    anchor_weights=anchor_weights)
         except PCGConvergenceError as exc:  # T_max: name the epoch and the limit (K5), re-raise
             exc.condition, exc.value, exc.limit, exc.epoch = (
                 "T_max", float(max_iterations), float(max_iterations), epoch)
@@ -1109,7 +1223,19 @@ class H2SNN(nn.Module):
             data.num_nodes, epoch=epoch, global_node_id=data.global_node_id,
             scope_index=data.scope_index, label_full=label_full,
         )
-        logits = self.readout(encoded.representation[data.target_indices])
+        target_rep = encoded.representation[data.target_indices]
+        logits = self.readout(target_rep)
+        if self.label_channel_head is not None and data.label_channels is not None:
+            if isinstance(self.label_channel_head, _GatedLabelChannelHead):
+                logits = logits + self.label_channel_head(
+                    data.label_channels.to(logits.dtype), target_rep.to(logits.dtype),
+                    dropout_p=self.label_channel_dropout,
+                )
+            else:
+                lc = nn.functional.dropout(data.label_channels, p=self.label_channel_dropout, training=self.training)
+                logits = logits + self.label_channel_head(lc.to(logits.dtype))
+        if self.multilabel_logit_norm and data.is_multilabel:
+            logits = nn.functional.layer_norm(logits, (logits.size(-1),))
         operator = encoded.operator
         if operator is None:
             return H2SNNOutput(logits=logits, x_star=encoded.x_star, h0=encoded.h0,
@@ -1185,6 +1311,12 @@ def build_model(config: TrainConfig, data: PreparedH2SData) -> H2SNN:
         # one projection of g per length of the listed meta-paths (every training draw has them).
         dims = dims._replace(face_lengths=literature_lengths(config.data.dataset_name),
                              path_actions=True)
+    if config.model.label_channel_hops > 0:
+        from src.data.label_channels import count_label_channels
+        dims = dims._replace(num_label_channels=count_label_channels(
+            data, config.model.label_channel_hops,
+            prune_backtrack=config.model.label_channel_prune_backtrack,
+        ))
     return H2SNN(config=config, dims=dims)
 
 
