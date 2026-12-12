@@ -192,7 +192,7 @@ def suggest_params(trial: optuna.Trial, *, arm: str, task_type: str, cell: str =
         params: dict[str, Any] = {
             "lr": trial.suggest_float("lr", 1e-4, 2e-2, log=True),
             "weight_decay": trial.suggest_categorical("weight_decay", [0.0, 1e-4, 1e-3, 1e-2, 1e-1, 0.5, 0.8]),
-            "optim_scheduler": trial.suggest_categorical("optim_scheduler", ["none", "cosine_restarts", "reduce_on_plateau"]),
+            "optim_scheduler": trial.suggest_categorical("optim_scheduler", ["none", "cosine", "cosine_restarts", "reduce_on_plateau"]),
             "input_dropout": trial.suggest_float("input_dropout", 0.0, 0.9),
             "encoder_dropout": trial.suggest_float("encoder_dropout", 0.0, 0.9),
             "explicit_layer_dropout": trial.suggest_float("explicit_layer_dropout", 0.0, 0.6),
@@ -200,7 +200,7 @@ def suggest_params(trial: optuna.Trial, *, arm: str, task_type: str, cell: str =
             "node_bottleneck_dim": trial.suggest_categorical("node_bottleneck_dim", [0, 16, 32, 64]),
             "explicit_layers": trial.suggest_categorical("explicit_layers", [2, 4, 6, 8, 10]),
             "wisp_max_length": trial.suggest_categorical("wisp_max_length", [2, 3, 4]),
-            "wisp_walks_per_anchor": trial.suggest_categorical("wisp_walks_per_anchor", [8, 16, 32]),
+            "wisp_walks_per_anchor": trial.suggest_categorical("wisp_walks_per_anchor", [8, 16, 32, 64]),
             "resample_paths": trial.suggest_categorical("resample_paths", [False, True]),
             "explicit_no_weight": trial.suggest_categorical("explicit_no_weight", [False, True]),
             "explicit_free_beta": trial.suggest_categorical("explicit_free_beta", [False, True]),
@@ -215,6 +215,11 @@ def suggest_params(trial: optuna.Trial, *, arm: str, task_type: str, cell: str =
             params["use_label_reuse"] = trial.suggest_categorical("use_label_reuse", [False, True])
             if cell == "imdb":
                 params["multilabel_mode"] = trial.suggest_categorical("multilabel_mode", ["balanced", "logit_norm"])
+        else:
+            params["explicit_map_type"] = "diag"
+            params["decoder_type"] = trial.suggest_categorical("decoder_type", ["dot", "distmult"])
+            params["lp_norm_mode"] = trial.suggest_categorical("lp_norm_mode", ["none", "layer_norm", "l2_norm"])
+            params["lp_logit_scale_init"] = trial.suggest_categorical("lp_logit_scale_init", [0.0, 2.0, 5.0, 10.0])
         return params
     params = {
         "lr": trial.suggest_float("lr", 1e-4, 2e-2, log=True),
