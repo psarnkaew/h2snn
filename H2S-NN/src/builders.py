@@ -122,7 +122,14 @@ def build_large_link_model(cfg: TrainConfig, data) -> H2SNN:
 
 
 def _checkpointer(cfg: TrainConfig) -> Checkpointer:
-    return Checkpointer(exp_dir=cfg.exp_dir, metric=cfg.checkpoint_metric, mode=cfg.checkpoint_mode)
+    tie_metric = "loss" if cfg.checkpoint_tie_break == "val_loss" else None
+    return Checkpointer(
+        exp_dir=cfg.exp_dir,
+        metric=cfg.checkpoint_metric,
+        mode=cfg.checkpoint_mode,
+        tie_break_metric=tie_metric,
+        tie_break_mode="min",
+    )
 
 
 def build_experiment_components(

@@ -616,7 +616,8 @@ class H2SNN(nn.Module):
                 rel_norm=model_config.explicit_rel_norm,
                 rel_norm_mode=model_config.explicit_rel_norm_mode,
                 no_weight=model_config.explicit_no_weight,
-                free_beta=model_config.explicit_free_beta)
+                free_beta=model_config.explicit_free_beta,
+                path_residual=model_config.explicit_path_residual)
             self.explicit_path_dropout = nn.Dropout(model_config.explicit_layer_dropout)
             # M4: softplus base gate starts at 1.0 (not sigmoid(-0.693)=0.33), plus zero-init
             # per-channel modulator 2*sigmoid(U h_f + b)_c starting at 1.0 (in base-LR + WD group).

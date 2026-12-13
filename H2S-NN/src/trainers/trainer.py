@@ -258,6 +258,11 @@ class Trainer:
                 metadata={"test": test_metrics},
             )
             with self.evaluation_weights():  # card 23 C5: the best checkpoint holds theta_ema
+                tie_score = (
+                    float(val_metrics["loss"])
+                    if getattr(self.cfg, "checkpoint_tie_break", "none") == "val_loss"
+                    else None
+                )
                 if self.checkpoint_smoothing > 1:  # card 23 C6: the trailing mean selects
                     is_best = self.checkpointer.save_if_best(
                         model=self.model,
@@ -266,6 +271,7 @@ class Trainer:
                         metrics=val_metrics,
                         metadata={"test": test_metrics},
                         score=self.smoothed_score(val_metrics),
+                        tie_score=tie_score,
                     )
                 else:
                     is_best = self.checkpointer.save_if_best(
@@ -274,6 +280,7 @@ class Trainer:
                         epoch=epoch,
                         metrics=val_metrics,
                         metadata={"test": test_metrics},
+                        tie_score=tie_score,
                     )
             if is_best:
                 self._best_epoch = epoch

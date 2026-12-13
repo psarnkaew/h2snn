@@ -73,6 +73,14 @@ def _rot2_t(c: torch.Tensor, s: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     return torch.stack([c * x0 + s * x1, -s * x0 + c * x1], dim=-1)
 
 
+def soft_rms(x: torch.Tensor) -> torch.Tensor:
+    """Parameter-free zero-preserving Soft-RMS scaling: `x / sqrt(1 + mean_c(x^2))`.
+    Maps 0 -> 0 with identity Jacobian at the origin, does not amplify tiny residuals,
+    and bounds output RMS <= 1."""
+    rms_sq = x.float().square().mean(dim=-1, keepdim=True)
+    return x * torch.rsqrt(1.0 + rms_sq).to(x.dtype)
+
+
 class ResidualLowRankLinear(nn.Module):
     """Residual low-rank map `W(x) = x + (x V) U^T`, zero-initialized on `U` so `W = I` at init."""
 
@@ -128,7 +136,8 @@ class ExplicitPathSheafEncoder(nn.Module):
                  path_transport: str = "tanh", path_mode: str = "full",
                  num_node_types: int = 0, readout_mode: str = "sum",
                  rel_norm: bool = False, rel_norm_mode: str = "scalar",
-                 no_weight: bool = False, free_beta: bool = False) -> None:
+                 no_weight: bool = False, free_beta: bool = False,
+                 path_residual: bool = False) -> None:
         super().__init__()
         if layers < 1:
             raise ValueError(f"explicit_layers must be >= 1, got {layers}.")
@@ -167,6 +176,9 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.rel_norm_mode = str(rel_norm_mode)
         self.no_weight = bool(no_weight)
         self.free_beta = bool(free_beta)
+        self.use_path_residual = bool(path_residual)
+        if self.use_path_residual and not self.use_two_branch:
+            raise ValueError("explicit_path_residual=True requires explicit_two_branch=True.")
         self.num_node_types = int(num_node_types)
         if self.rel_norm_mode not in ("scalar", "channel"):
             raise ValueError(f"explicit_rel_norm_mode must be 'scalar' or 'channel', got {self.rel_norm_mode!r}.")
@@ -218,13 +230,15 @@ class ExplicitPathSheafEncoder(nn.Module):
                 for _ in range(self.num_path_layers)
             ])
             self.theta_alpha_path = nn.Parameter(torch.tensor(math.log(alpha_init / (1.0 - alpha_init))))
-            self.path_layer_weights = nn.Parameter(torch.zeros(self.num_path_layers + 1, d))
-            self.branch_norm_edge = nn.LayerNorm(d)
-            self.branch_norm_path = nn.LayerNorm(d)
-            gate_hidden = min(64, d)
-            self.branch_gate = nn.Sequential(nn.Linear(2 * d, gate_hidden), nn.GELU(), nn.Linear(gate_hidden, 2))
-            nn.init.zeros_(self.branch_gate[-1].weight)
-            nn.init.zeros_(self.branch_gate[-1].bias)
+            path_beta_rows = self.num_path_layers if self.use_path_residual else (self.num_path_layers + 1)
+            self.path_layer_weights = nn.Parameter(torch.zeros(path_beta_rows, d))
+            if not (self.use_path_residual and self.readout_mode == "multi_view"):
+                self.branch_norm_edge = nn.LayerNorm(d)
+                self.branch_norm_path = nn.LayerNorm(d)
+                gate_hidden = min(64, d)
+                self.branch_gate = nn.Sequential(nn.Linear(2 * d, gate_hidden), nn.GELU(), nn.Linear(gate_hidden, 2))
+                nn.init.zeros_(self.branch_gate[-1].weight)
+                nn.init.zeros_(self.branch_gate[-1].bias)
         self.mv_norm_self: nn.LayerNorm | None = None
         self.mv_norm_edge: nn.LayerNorm | None = None
         self.mv_norm_path: nn.LayerNorm | None = None
@@ -234,7 +248,7 @@ class ExplicitPathSheafEncoder(nn.Module):
             n_views = 3 if self.use_two_branch else 2
             self.mv_norm_self = nn.LayerNorm(d)
             self.mv_norm_edge = nn.LayerNorm(d)
-            if self.use_two_branch:
+            if self.use_two_branch and not self.use_path_residual:
                 self.mv_norm_path = nn.LayerNorm(d)
             self.mv_drop = nn.Dropout(dropout)
             self.mv_proj = nn.Linear(n_views * d, d)
@@ -311,7 +325,36 @@ class ExplicitPathSheafEncoder(nn.Module):
     def path_layer_betas(self) -> torch.Tensor | None:
         if self.path_layer_weights is None:
             return None
-        return (1.0 / float(self.num_path_layers + 1)) + self.path_layer_weights
+        denom = float(self.num_path_layers if self.use_path_residual else (self.num_path_layers + 1))
+        return (1.0 / denom) + self.path_layer_weights
+
+    @staticmethod
+    def _weight_matrix_stats(layers_list: nn.ModuleList, d: int) -> tuple[float, float]:
+        """Mean `||W_l - I||_F / sqrt(d)` and mean `||W_l||_F` across layers."""
+        eye: torch.Tensor | None = None
+        devs: list[float] = []
+        frobs: list[float] = []
+        denom = math.sqrt(float(d))
+        for layer in layers_list:
+            mod = layer.weight
+            if isinstance(mod, nn.Identity):
+                devs.append(0.0)
+                frobs.append(denom)
+            elif isinstance(mod, ResidualLowRankLinear):
+                delta = mod.up.weight @ mod.down.weight
+                if eye is None:
+                    eye = torch.eye(d, dtype=delta.dtype, device=delta.device)
+                devs.append(float(delta.norm("fro") / denom))
+                frobs.append(float((eye + delta).norm("fro")))
+            elif isinstance(mod, nn.Linear):
+                w = mod.weight
+                if eye is None:
+                    eye = torch.eye(d, dtype=w.dtype, device=w.device)
+                devs.append(float((w - eye).norm("fro") / denom))
+                frobs.append(float(w.norm("fro")))
+        if not devs:
+            return 0.0, 0.0
+        return sum(devs) / len(devs), sum(frobs) / len(frobs)
 
     def learned_scalars(self) -> dict[str, object]:
         """alpha, eta_t, gamma_t, per-depth mean beta_t, and per-channel L1 gain `beta_abs_sum_mean`."""
@@ -754,8 +797,11 @@ class ExplicitPathSheafEncoder(nn.Module):
         return out
 
     def _rel_1hop_term(self, h0: torch.Tensor, edge_index: torch.Tensor,
-                       edge_type: torch.Tensor, num_nodes: int) -> torch.Tensor:
-        """Relation-wise 1-hop neighbor average of `h0` with one learned scalar weight per directed relation."""
+                       edge_type: torch.Tensor, self_inverse: torch.Tensor,
+                       num_nodes: int) -> torch.Tensor:
+        """Relation-wise 1-hop neighbor average of `h0`.
+        Self-inverse relations pool both endpoints symmetrically (invariant to edge orientation)
+        under `rel_1hop_weights[r]`; directed relations keep separate forward/backward weights."""
         assert self.rel_1hop_weights is not None
         out = torch.zeros_like(h0)
         u, v = edge_index[0], edge_index[1]
@@ -765,16 +811,25 @@ class ExplicitPathSheafEncoder(nn.Module):
                 continue
             ur, vr = u[mask], v[mask]
             ones = torch.ones(ur.size(0), dtype=h0.dtype, device=h0.device)
-            deg_u = torch.zeros(num_nodes, dtype=h0.dtype, device=h0.device)
-            deg_u.index_add_(0, ur, ones)
-            agg_u = torch.zeros_like(h0)
-            agg_u.index_add_(0, ur, h0[vr])
-            out = out + self.rel_1hop_weights[r] * (agg_u / deg_u.clamp_min(1.0).unsqueeze(-1))
-            deg_v = torch.zeros(num_nodes, dtype=h0.dtype, device=h0.device)
-            deg_v.index_add_(0, vr, ones)
-            agg_v = torch.zeros_like(h0)
-            agg_v.index_add_(0, vr, h0[ur])
-            out = out + self.rel_1hop_weights[self.num_relations + r] * (agg_v / deg_v.clamp_min(1.0).unsqueeze(-1))
+            if bool(self_inverse[mask].any()):
+                deg = torch.zeros(num_nodes, dtype=h0.dtype, device=h0.device)
+                agg = torch.zeros_like(h0)
+                deg.index_add_(0, ur, ones)
+                deg.index_add_(0, vr, ones)
+                agg.index_add_(0, ur, h0[vr])
+                agg.index_add_(0, vr, h0[ur])
+                out = out + self.rel_1hop_weights[r] * (agg / deg.clamp_min(1.0).unsqueeze(-1))
+            else:
+                deg_u = torch.zeros(num_nodes, dtype=h0.dtype, device=h0.device)
+                deg_u.index_add_(0, ur, ones)
+                agg_u = torch.zeros_like(h0)
+                agg_u.index_add_(0, ur, h0[vr])
+                out = out + self.rel_1hop_weights[r] * (agg_u / deg_u.clamp_min(1.0).unsqueeze(-1))
+                deg_v = torch.zeros(num_nodes, dtype=h0.dtype, device=h0.device)
+                deg_v.index_add_(0, vr, ones)
+                agg_v = torch.zeros_like(h0)
+                agg_v.index_add_(0, vr, h0[ur])
+                out = out + self.rel_1hop_weights[self.num_relations + r] * (agg_v / deg_v.clamp_min(1.0).unsqueeze(-1))
         return out
 
     def _path_layer(self, index: int, y: torch.Tensor, h0: torch.Tensor, edge_index: torch.Tensor,
@@ -900,42 +955,82 @@ class ExplicitPathSheafEncoder(nn.Module):
         z_edge = sum(betas[t] * s for t, s in enumerate(states))
         z = z_edge
         z_path: torch.Tensor | None = None
+        r_p: torch.Tensor | None = None
+        r_p_norm: torch.Tensor | None = None
         has_paths = bool(groups)
         two_branch_path_w_mean: float | None = None
+        two_branch_ego_w_mean: float | None = None
         if self.use_two_branch:
-            assert (self.path_layers_list is not None and self.theta_alpha_path is not None
-                    and self.branch_norm_edge is not None and self.branch_norm_path is not None
-                    and self.branch_gate is not None)
+            assert self.path_layers_list is not None and self.theta_alpha_path is not None
             self._path_diag = [(0.0, 0.0)] * self.num_path_layers
-            if has_paths:
-                alpha_path = h0.new_zeros(()) if self.disable_anchor else torch.sigmoid(self.theta_alpha_path)
-                p_states = [h0]
-                y = h0
-                p_groups, p_weights = tuple(groups), tuple(weights)
-                for index in range(self.num_path_layers):
-                    p_args = (index, y, h0, edge_index, rel, self_inverse, p_groups, p_weights,
-                              num_nodes, alpha_path, node_type, static_f_src, static_f_tgt)
-                    if self.checkpointing and torch.is_grad_enabled():
-                        y = checkpoint(self._path_layer, *p_args, use_reentrant=False)
-                    else:
-                        y = self._path_layer(*p_args)
-                    p_states.append(y)
-                p_betas = self.path_layer_betas()
-                assert p_betas is not None
-                z_path = sum(p_betas[t] * s for t, s in enumerate(p_states))
+            if self.use_path_residual:
+                if has_paths:
+                    alpha_path = h0.new_zeros(()) if self.disable_anchor else torch.sigmoid(self.theta_alpha_path)
+                    p_states = [h0]
+                    y = h0
+                    p_groups, p_weights = tuple(groups), tuple(weights)
+                    for index in range(self.num_path_layers):
+                        p_args = (index, y, h0, edge_index, rel, self_inverse, p_groups, p_weights,
+                                  num_nodes, alpha_path, node_type, static_f_src, static_f_tgt)
+                        if self.checkpointing and torch.is_grad_enabled():
+                            y = checkpoint(self._path_layer, *p_args, use_reentrant=False)
+                        else:
+                            y = self._path_layer(*p_args)
+                        p_states.append(y)
+                    p_betas = self.path_layer_betas()
+                    assert p_betas is not None
+                    r_p = sum(p_betas[t] * (p_states[t + 1] - h0) for t in range(self.num_path_layers))
+                    r_p_norm = soft_rms(r_p)
+                else:
+                    r_p = torch.zeros_like(h0)
+                    r_p_norm = torch.zeros_like(h0)
+                z_path = r_p_norm
                 if self.readout_mode != "multi_view":
-                    gate_in = torch.cat([self.branch_norm_edge(z_edge), self.branch_norm_path(z_path)], dim=-1)
+                    assert (self.branch_norm_edge is not None and self.branch_norm_path is not None
+                            and self.branch_gate is not None)
+                    gate_in = torch.cat([self.branch_norm_edge(z_edge), self.branch_norm_path(h0)], dim=-1)
                     w_branch = torch.softmax(self.branch_gate(gate_in), dim=-1)
-                    z = w_branch[:, 0:1] * z_edge + w_branch[:, 1:2] * z_path
+                    z_base = w_branch[:, 0:1] * z_edge + w_branch[:, 1:2] * h0
+                    z = z_base + r_p_norm
                     with torch.no_grad():
                         self.last_branch_gate = w_branch[:, 1].detach()
-                        two_branch_path_w_mean = float(w_branch[:, 1].mean())
+                        two_branch_ego_w_mean = float(w_branch[:, 1].mean())
+            else:
+                assert (self.branch_norm_edge is not None and self.branch_norm_path is not None
+                        and self.branch_gate is not None)
+                if has_paths:
+                    alpha_path = h0.new_zeros(()) if self.disable_anchor else torch.sigmoid(self.theta_alpha_path)
+                    p_states = [h0]
+                    y = h0
+                    p_groups, p_weights = tuple(groups), tuple(weights)
+                    for index in range(self.num_path_layers):
+                        p_args = (index, y, h0, edge_index, rel, self_inverse, p_groups, p_weights,
+                                  num_nodes, alpha_path, node_type, static_f_src, static_f_tgt)
+                        if self.checkpointing and torch.is_grad_enabled():
+                            y = checkpoint(self._path_layer, *p_args, use_reentrant=False)
+                        else:
+                            y = self._path_layer(*p_args)
+                        p_states.append(y)
+                    p_betas = self.path_layer_betas()
+                    assert p_betas is not None
+                    z_path = sum(p_betas[t] * s for t, s in enumerate(p_states))
+                    if self.readout_mode != "multi_view":
+                        gate_in = torch.cat([self.branch_norm_edge(z_edge), self.branch_norm_path(z_path)], dim=-1)
+                        w_branch = torch.softmax(self.branch_gate(gate_in), dim=-1)
+                        z = w_branch[:, 0:1] * z_edge + w_branch[:, 1:2] * z_path
+                        with torch.no_grad():
+                            self.last_branch_gate = w_branch[:, 1].detach()
+                            two_branch_path_w_mean = float(w_branch[:, 1].mean())
         if self.readout_mode == "multi_view":
             assert (self.mv_norm_self is not None and self.mv_norm_edge is not None
                     and self.mv_drop is not None and self.mv_proj is not None)
             if self.use_two_branch:
-                assert self.mv_norm_path is not None
-                p_view = self.mv_norm_path(z_path) if z_path is not None else torch.zeros_like(h0)
+                if self.use_path_residual:
+                    assert r_p_norm is not None
+                    p_view = r_p_norm
+                else:
+                    assert self.mv_norm_path is not None
+                    p_view = self.mv_norm_path(z_path) if z_path is not None else torch.zeros_like(h0)
                 mv_in = torch.cat([self.mv_norm_self(h0), self.mv_norm_edge(z_edge), p_view], dim=-1)
             else:
                 mv_in = torch.cat([self.mv_norm_self(h0), self.mv_norm_edge(z_edge)], dim=-1)
@@ -944,7 +1039,7 @@ class ExplicitPathSheafEncoder(nn.Module):
         if self.rel_1hop_weights is not None:
             if edge_type is None:
                 raise ValueError("explicit_rel_1hop requires edge_type in forward().")
-            rel_term = self._rel_1hop_term(h0, edge_index, edge_type, num_nodes)
+            rel_term = self._rel_1hop_term(h0, edge_index, edge_type, self_inverse, num_nodes)
             z = z + rel_term
             with torch.no_grad():
                 rel_rms = float(rel_term.pow(2).mean().sqrt())
@@ -978,6 +1073,7 @@ class ExplicitPathSheafEncoder(nn.Module):
                 float(nn.functional.softplus(l.theta_gamma)) if l.theta_gamma is not None else 0.0
                 for l in self.layers
             ) / float(self.num_layers)
+            edge_w_dev, edge_w_frob = self._weight_matrix_stats(self.layers, self.d)
             diag: dict[str, float] = {
                 "explicit_alpha": float(alpha),
                 "explicit_gamma_mean": gamma_mean,
@@ -990,11 +1086,22 @@ class ExplicitPathSheafEncoder(nn.Module):
                 "z_norm_mean": float(z_norms.mean()),
                 "z_norm_max": float(z_norms.max()),
                 "beta_abs_sum_mean": float(betas.abs().sum(dim=0).mean()),
+                "edge_W_identity_deviation": edge_w_dev,
+                "edge_W_frobenius_norm": edge_w_frob,
             }
+            if self.path_layers_list is not None:
+                path_w_dev, path_w_frob = self._weight_matrix_stats(self.path_layers_list, self.d)
+                diag["path_W_identity_deviation"] = path_w_dev
+                diag["path_W_frobenius_norm"] = path_w_frob
+            if r_p is not None and r_p_norm is not None:
+                diag["structural_residual_rms"] = float(r_p.pow(2).mean().sqrt())
+                diag["structural_residual_norm_rms"] = float(r_p_norm.pow(2).mean().sqrt())
             for L, tn in sorted(self._transport_norms.items()):
                 diag[f"transport_norm_L{L}"] = tn
             if two_branch_path_w_mean is not None:
                 diag["two_branch_path_w_mean"] = two_branch_path_w_mean
+            if two_branch_ego_w_mean is not None:
+                diag["two_branch_ego_w_mean"] = two_branch_ego_w_mean
             if self.rel_1hop_weights is not None:
                 diag["rel_1hop_rms"] = rel_rms
                 diag["rel_1hop_w_abs_mean"] = float(self.rel_1hop_weights.abs().mean())

@@ -124,6 +124,7 @@ PARAM_PATHS: dict[str, tuple[str, str, type]] = {
     "explicit_rel_norm_mode": ("model", "explicit_rel_norm_mode", str),
     "explicit_no_weight": ("model", "explicit_no_weight", bool),
     "explicit_free_beta": ("model", "explicit_free_beta", bool),
+    "explicit_path_residual": ("model", "explicit_path_residual", bool),
     "classifier_type": ("model", "classifier_type", str),
     "feature_projection_policy": ("model", "feature_projection_policy", str),
     "use_label_reuse": ("model", "use_label_reuse", bool),

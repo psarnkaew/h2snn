@@ -1502,6 +1502,7 @@ class ModelConfig:
     explicit_rel_norm_mode: str = "scalar"
     explicit_no_weight: bool = False
     explicit_free_beta: bool = False
+    explicit_path_residual: bool = False
     classifier_type: str = "mlp"
     feature_projection_policy: str = "type_specific"
     label_channel_prune_backtrack: bool = False
@@ -1555,6 +1556,7 @@ class ModelConfig:
                      "explicit_disable_anchor", "explicit_two_branch", "explicit_rel_attn", "lp_l2_norm",
                      "explicit_aug_degree", "explicit_static_maps", "explicit_fixed_lphp",
                      "explicit_rel_norm", "explicit_no_weight", "explicit_free_beta",
+                     "explicit_path_residual",
                      "label_channel_prune_backtrack", "multilabel_logit_norm"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"model.{name} must be a boolean, got {getattr(self, name)!r}.")
@@ -1607,6 +1609,10 @@ class ModelConfig:
         if self.propagation == "explicit_anchored":
             if self.explicit_map_type in ("general2", "ortho2") and self.d % 2:
                 raise ValueError(f"model.explicit_map_type {self.explicit_map_type} needs an even d, got {self.d}.")
+            if self.explicit_path_residual and not self.explicit_two_branch:
+                raise ValueError(
+                    "model.explicit_path_residual=True requires model.explicit_two_branch=True."
+                )
             if self.arm not in ("full", "no_path_cells"):
                 raise ValueError("model.propagation explicit_anchored supports arm full and no_path_cells only, "
                                  f"got {self.arm!r}.")
@@ -1725,6 +1731,7 @@ class ModelConfig:
             explicit_rel_norm_mode=str(raw.get("explicit_rel_norm_mode", "scalar")),
             explicit_no_weight=bool(raw.get("explicit_no_weight", False)),
             explicit_free_beta=bool(raw.get("explicit_free_beta", False)),
+            explicit_path_residual=raw.get("explicit_path_residual", False),
             classifier_type=str(raw.get("classifier_type", "mlp")),
             feature_projection_policy=str(raw.get("feature_projection_policy", "type_specific")),
             label_channel_prune_backtrack=raw.get("label_channel_prune_backtrack", False),
@@ -1920,6 +1927,7 @@ class TrainConfig:
     # Card 23 C6 (full-batch NC trainer only): epoch e is scored by the mean of the checkpoint
     # metric over epochs max(0, e - w + 1)..e; 1 (default) = the epoch's own value.
     checkpoint_smoothing: int = 1
+    checkpoint_tie_break: str = "none"
     use_wandb: bool = False
     wandb_project: str = "h2snn"
     wandb_entity: str = ""
@@ -1939,6 +1947,10 @@ class TrainConfig:
                 or self.checkpoint_smoothing < 1):
             raise ValueError(
                 f"checkpoint_smoothing must be an integer >= 1, got {self.checkpoint_smoothing!r}.")
+        if self.checkpoint_tie_break not in ("none", "val_loss"):
+            raise ValueError(
+                f"checkpoint_tie_break must be 'none' or 'val_loss', got {self.checkpoint_tie_break!r}."
+            )
         if self.ablation.fact_maps_identity and self.model.arm not in IDENTITY_MAP_ARMS:
             raise ValueError(
                 f"ablation.fact_maps_identity is defined for model.arm in {IDENTITY_MAP_ARMS} (S2, S0; "
@@ -2009,6 +2021,7 @@ class TrainConfig:
                 else int(raw["epochs"]))),
             # Not cast with int(): 2.9 or `true` must fail validation.
             checkpoint_smoothing=raw.get("checkpoint_smoothing", 1),
+            checkpoint_tie_break=str(raw.get("checkpoint_tie_break", "none")),
             use_wandb=bool(raw.get("use_wandb", False)),
             wandb_project=str(raw.get("wandb_project", "h2snn")),
             wandb_entity=str(raw.get("wandb_entity", "")),
@@ -2087,6 +2100,8 @@ EXTRA_DEFAULT_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "explicit_rel_norm_mode"), "scalar"),
     (("model", "explicit_no_weight"), False),
     (("model", "explicit_free_beta"), False),
+    (("model", "explicit_path_residual"), False),
+    (("checkpoint_tie_break",), "none"),
     (("model", "classifier_type"), "mlp"),
     (("model", "feature_projection_policy"), "type_specific"),
     (("data", "wisp_stratified"), False),
