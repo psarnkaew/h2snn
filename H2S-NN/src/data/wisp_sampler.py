@@ -242,9 +242,24 @@ def sample_wisp_walks(graph: ActionGraph, node_type: torch.Tensor, anchors: torc
     node_type = node_type.to(device)
     k_local = torch.arange(r, device=device, dtype=torch.float64).repeat(anchors.numel()) if stratified else None
     n_len = max_length - 1
+    rank_in_len: torch.Tensor | None = None
+    count_in_len: torch.Tensor | None = None
     if stratified and proposal is None and k_local is not None:
         u_len = (k_local + uniform(0)) / float(r)
         length = 2 + (u_len * n_len).long().clamp(max=n_len - 1)
+        # Unbiased per-(anchor, realized_length) randomized stratification for hop=1 action.
+        # Uses uniform(1) (unused when proposal is None) as an independent permutation key so
+        # conditional on realized length l, u_action is exact Uniform(0, 1) with zero bias
+        # even when r is not divisible by n_len.
+        anchor_pos = torch.arange(anchors.numel(), device=device, dtype=torch.long).repeat_interleave(r)
+        grp = anchor_pos * n_len + (length - 2)
+        counts = torch.bincount(grp, minlength=anchors.numel() * n_len)
+        count_in_len = counts[grp].clamp_min(1).double()
+        order_u = torch.argsort(uniform(1))
+        order = order_u[torch.argsort(grp[order_u], stable=True)]
+        starts = torch.cumsum(counts, dim=0) - counts
+        rank_in_len = torch.empty(num, device=device, dtype=torch.long)
+        rank_in_len[order] = torch.arange(num, device=device, dtype=torch.long) - starts[grp[order]]
     else:
         length = 2 + (uniform(0) * n_len).long().clamp(max=n_len - 1)
     from_q = torch.zeros(num, dtype=torch.bool, device=device)
@@ -272,12 +287,11 @@ def sample_wisp_walks(graph: ActionGraph, node_type: torch.Tensor, anchors: torc
     current = anchor.clone()
     for hop in range(1, max_length + 1):  # loop over hops (<= l_max)
         u_action = uniform(1 + 2 * hop)
-        if stratified and proposal is None and k_local is not None:
+        if stratified and proposal is None and rank_in_len is not None and count_in_len is not None:
             if hop == 1:
-                per_len = max(1, r // n_len)
-                u_action = (torch.remainder(k_local, float(per_len)) + u_action) / float(per_len)
+                u_action = (rank_in_len.double() + u_action) / count_in_len
             else:
-                u_action = torch.remainder(u_action + k_local * 0.6180339887498949, 1.0)
+                u_action = torch.remainder(u_action + rank_in_len.double() * 0.6180339887498949, 1.0)
         u_fact = uniform(2 + 2 * hop)
         active = alive & (hop <= length)
         open_, v_action, v_position, v_valid = open_actions(graph, current, nodes[:, :hop])  # |N(a)|

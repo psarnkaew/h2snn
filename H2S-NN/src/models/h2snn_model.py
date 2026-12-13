@@ -54,7 +54,7 @@ from src.models.sheaf_energy import (
     build_cell_group,
 )
 from src.models.explicit_sheaf import ExplicitPathSheafEncoder
-from src.models.node_encoder import TypeSpecificNodeEncoder
+from src.models.node_encoder import TypeSpecificNodeEncoder, infer_feature_space_groups
 from src.models.orthogonal import Orthogonal
 from src.models.sheaf_maps import TD1Factors, TD1NodeToEdgeSheaf, validate_map_rank
 from src.models.vertex_path_laplacian import HolonomyEdgeTerm
@@ -117,6 +117,10 @@ class ModelDims(NamedTuple):
     path_actions: bool = False
     # Number of meta-path training-label channels `[N_target, num_label_channels * num_classes]`.
     num_label_channels: int = 0
+    # Verified shared semantic feature-space group id per node type (-1 for featureless).
+    feature_space_groups: tuple[int, ...] | None = None
+    # Target node type id for node classification diagnostics (None for LP/GC).
+    target_node_type_id: int | None = None
 
     @classmethod
     def from_prepared_data(cls, data: PreparedH2SData) -> "ModelDims":
@@ -125,6 +129,9 @@ class ModelDims(NamedTuple):
             feature_dims=data.feature_dims,
             node_slices=data.node_slices,
         )
+        fs_groups = infer_feature_space_groups(data.x, data.node_type, data.edge_index, type_dims)
+        tgt_id = (data.node_type_names.index(data.target_node_type)
+                  if data.target_node_type in data.node_type_names else None)
         return cls(
             in_channels=data.x.size(1),
             num_node_types=len(data.node_type_names),
@@ -136,6 +143,8 @@ class ModelDims(NamedTuple):
             type_offsets=type_offsets,
             face_lengths=face_lengths_of(data.face_groups),
             self_inverse_relations=_self_inverse_of(data),
+            feature_space_groups=fs_groups,
+            target_node_type_id=tgt_id,
         )
 
     @classmethod
@@ -145,6 +154,7 @@ class ModelDims(NamedTuple):
             feature_dims=data.feature_dims,
             node_slices=data.node_slices,
         )
+        fs_groups = infer_feature_space_groups(data.x, data.node_type, data.edge_index, type_dims)
         return cls(
             in_channels=data.x.size(1),
             num_node_types=len(data.node_type_names),
@@ -157,6 +167,7 @@ class ModelDims(NamedTuple):
             type_offsets=type_offsets,
             face_lengths=face_lengths_of(data.face_groups),
             self_inverse_relations=_self_inverse_of(data),
+            feature_space_groups=fs_groups,
         )
 
 
@@ -472,6 +483,7 @@ class H2SNN(nn.Module):
         # node-classification label input.
         self.num_relations = dims.num_relations
         self.num_node_types = dims.num_node_types
+        self.target_node_type_id = dims.target_node_type_id
         self.featureless_type_ids = tuple(
             i for i, d_in in enumerate(dims.type_input_dims or ()) if d_in == 0
         )
@@ -505,6 +517,11 @@ class H2SNN(nn.Module):
                 label_dropout=model_config.label_dropout,
                 label_dim=dims.num_classes if self.label_reuse else 0,
                 bottleneck_dim=model_config.node_bottleneck_dim,
+                feature_space_groups=(
+                    dims.feature_space_groups
+                    if model_config.feature_projection_policy == "shared_feature_space"
+                    else None
+                ),
             )
         self.relation_embedding = nn.Embedding(dims.num_relations, model_config.d_r)
         # rho(r) = r relations of the data's fact layer (the GC path builder needs them).
@@ -1021,6 +1038,14 @@ class H2SNN(nn.Module):
         z = self.explicit_encoder(h0, edge_index, rel, self_inverse[edge_type], groups, weights,
                                   num_nodes, edge_type=edge_type, node_type=node_type)
         stats.update(self.explicit_encoder.last_diag_stats)
+        if (self.explicit_encoder.last_branch_gate is not None
+                and node_type is not None and self.target_node_type_id is not None):
+            with torch.no_grad():
+                tmask = node_type == self.target_node_type_id
+                if bool(tmask.any()):
+                    tg = self.explicit_encoder.last_branch_gate[tmask]
+                    stats["target_path_gate_mean"] = float(tg.mean())
+                    stats["target_path_gate_std"] = float(tg.std(unbiased=False))
         self.last_path_stats = stats
         return z
 

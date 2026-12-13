@@ -5,6 +5,127 @@ import torch.nn.functional as F
 from torch import nn
 
 
+def infer_feature_space_groups(
+    x: torch.Tensor,
+    node_type: torch.Tensor,
+    edge_index: torch.Tensor,
+    type_input_dims: tuple[int, ...],
+    *,
+    support_threshold: float = 0.98,
+    profile_corr_threshold: float = 0.90,
+) -> tuple[int, ...]:
+    """Identify featured node types sharing a verified semantic feature space.
+
+    Two featured node types `(t1, t2)` with identical raw feature width `d > 0`
+    are grouped into the same projection space only when either:
+    1. Exact 1-hop incidence support alignment holds (e.g., ACM paper/author/subject
+       sharing the 1,902-word BoW vocabulary where `X_A = 1[B_AP X_P > 0]`), or
+    2. For non-adjacent non-negative same-width types (`d >= 32`), their column-wise
+       mean activation profiles correlate strongly (`r >= profile_corr_threshold`,
+       e.g., IMDB director/actor sharing the 3,341-word BoW vocabulary).
+
+    Featureless types (`d == 0`) receive `-1`. Zero label information is accessed.
+    """
+    num_types = len(type_input_dims)
+    parent = list(range(num_types))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    x_cpu = x.detach().cpu().float()
+    nt_cpu = node_type.detach().cpu().long()
+    ei_cpu = edge_index.detach().cpu().long() if edge_index.numel() > 0 else torch.zeros((2, 0), dtype=torch.long)
+    u_all, v_all = ei_cpu[0], ei_cpu[1]
+    nt_u = nt_cpu[u_all] if ei_cpu.size(1) > 0 else torch.zeros(0, dtype=torch.long)
+    nt_v = nt_cpu[v_all] if ei_cpu.size(1) > 0 else torch.zeros(0, dtype=torch.long)
+
+    def _support_aligned(src_type: int, dst_type: int, dim: int) -> bool:
+        if ei_cpu.size(1) == 0:
+            return False
+        m1 = (nt_u == src_type) & (nt_v == dst_type)
+        m2 = (nt_u == dst_type) & (nt_v == src_type)
+        if not (bool(m1.any()) or bool(m2.any())):
+            return False
+        src_nodes = torch.cat([u_all[m1], v_all[m2]])
+        dst_nodes = torch.cat([v_all[m1], u_all[m2]])
+        dst_mask = nt_cpu == dst_type
+        dst_ids = dst_mask.nonzero(as_tuple=False).view(-1)
+        if dst_ids.numel() == 0:
+            return False
+        src_x = x_cpu[nt_cpu == src_type, :dim]
+        dst_x = x_cpu[dst_ids, :dim]
+        if src_x.numel() == 0 or dst_x.numel() == 0:
+            return False
+        if float(src_x.min()) < 0.0 or float(dst_x.min()) < 0.0:
+            return False
+        # Support-incidence alignment is only informative for non-negative features with actual zeros (e.g. BoW).
+        dst_pos_all = dst_x > 0
+        if float(dst_pos_all.float().mean()) >= 0.95:
+            return False
+        # Map global dst_ids -> local 0..n_dst-1
+        local_map = torch.full((x_cpu.size(0),), -1, dtype=torch.long)
+        local_map[dst_ids] = torch.arange(dst_ids.numel(), dtype=torch.long)
+        dst_local = local_map[dst_nodes]
+        agg = torch.zeros((dst_ids.numel(), dim), dtype=torch.float32)
+        agg.index_add_(0, dst_local, x_cpu[src_nodes, :dim].abs())
+        has_nbr = torch.zeros(dst_ids.numel(), dtype=torch.bool)
+        has_nbr[dst_local] = True
+        if not bool(has_nbr.any()):
+            return False
+        agg_pos = agg[has_nbr] > 0
+        dst_pos = x_cpu[dst_ids[has_nbr], :dim] > 0
+        if float(agg_pos.float().mean()) >= 0.95:
+            return False
+        inter = (agg_pos & dst_pos).float().sum().item()
+        n_agg = agg_pos.float().sum().item()
+        n_dst = dst_pos.float().sum().item()
+        if n_agg == 0.0 or n_dst == 0.0:
+            return False
+        return (inter / n_dst) >= support_threshold and (inter / n_agg) >= support_threshold
+
+    for t1 in range(num_types):
+        d1 = int(type_input_dims[t1])
+        if d1 <= 0:
+            continue
+        for t2 in range(t1 + 1, num_types):
+            if int(type_input_dims[t2]) != d1:
+                continue
+            if _support_aligned(t1, t2, d1) or _support_aligned(t2, t1, d1):
+                union(t1, t2)
+                continue
+            if d1 >= 32:
+                x1 = x_cpu[nt_cpu == t1, :d1]
+                x2 = x_cpu[nt_cpu == t2, :d1]
+                if x1.size(0) > 0 and x2.size(0) > 0 and float(x1.min()) >= 0.0 and float(x2.min()) >= 0.0:
+                    m1 = x1.mean(dim=0)
+                    m2 = x2.mean(dim=0)
+                    m1c = m1 - m1.mean()
+                    m2c = m2 - m2.mean()
+                    denom = float(m1c.norm() * m2c.norm())
+                    if denom > 1e-12 and float((m1c * m2c).sum()) / denom >= profile_corr_threshold:
+                        union(t1, t2)
+
+    group_map: dict[int, int] = {}
+    groups: list[int] = []
+    for t in range(num_types):
+        if int(type_input_dims[t]) <= 0:
+            groups.append(-1)
+            continue
+        root = find(t)
+        if root not in group_map:
+            group_map[root] = len(group_map)
+        groups.append(group_map[root])
+    return tuple(groups)
+
+
 class TypeSpecificNodeEncoder(nn.Module):
     """Project each node type into the shared stalk space with its own linear map.
 
@@ -48,6 +169,7 @@ class TypeSpecificNodeEncoder(nn.Module):
         label_dim: int = 0,
         label_dropout: float = 0.0,
         bottleneck_dim: int = 0,
+        feature_space_groups: tuple[int, ...] | None = None,
     ) -> None:
         super().__init__()
         if featureless_init not in ("embedding", "hybrid_d3", "type_only"):
@@ -104,12 +226,30 @@ class TypeSpecificNodeEncoder(nn.Module):
 
         # ModuleList entries are positional, so every type occupies a slot in both lists
         # and exactly one of the two is populated. `None` marks the branch not taken.
+        if feature_space_groups is not None and len(feature_space_groups) != num_node_types:
+            raise ValueError(
+                f"feature_space_groups has {len(feature_space_groups)} entries, expected {num_node_types}."
+            )
+        self.feature_space_groups = tuple(int(g) for g in feature_space_groups) if feature_space_groups is not None else None
+        shared_projs: dict[int, tuple[int, nn.Module]] = {}
         self.encoders = nn.ModuleList()
         self.identity_embeddings = nn.ModuleList()
         for node_type_id in range(num_node_types):
             type_dim = self.type_input_dims[node_type_id]
             if type_dim > 0:
-                self.encoders.append(_linear_proj(type_dim))
+                gid = self.feature_space_groups[node_type_id] if self.feature_space_groups is not None else -1
+                if gid >= 0 and gid in shared_projs:
+                    prev_dim, proj = shared_projs[gid]
+                    if prev_dim != type_dim:
+                        raise ValueError(
+                            f"Shared feature_space_group {gid} has mismatched dims {prev_dim} vs {type_dim}."
+                        )
+                    self.encoders.append(proj)
+                else:
+                    proj = _linear_proj(type_dim)
+                    if gid >= 0:
+                        shared_projs[gid] = (type_dim, proj)
+                    self.encoders.append(proj)
                 self.identity_embeddings.append(nn.Identity())
             else:
                 num_nodes = int((type_num_nodes or ())[node_type_id])

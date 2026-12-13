@@ -1503,6 +1503,7 @@ class ModelConfig:
     explicit_no_weight: bool = False
     explicit_free_beta: bool = False
     classifier_type: str = "mlp"
+    feature_projection_policy: str = "type_specific"
     label_channel_prune_backtrack: bool = False
     label_channel_fusion: str = "linear"
     multilabel_logit_norm: bool = False
@@ -1565,6 +1566,11 @@ class ModelConfig:
         if self.classifier_type not in ("mlp", "linear"):
             raise ValueError(
                 f"model.classifier_type must be 'mlp' or 'linear', got {self.classifier_type!r}."
+            )
+        if self.feature_projection_policy not in ("type_specific", "shared_feature_space"):
+            raise ValueError(
+                "model.feature_projection_policy must be 'type_specific' or 'shared_feature_space', "
+                f"got {self.feature_projection_policy!r}."
             )
         if self.explicit_path_transport not in ("tanh", "unit"):
             raise ValueError(
@@ -1720,6 +1726,7 @@ class ModelConfig:
             explicit_no_weight=bool(raw.get("explicit_no_weight", False)),
             explicit_free_beta=bool(raw.get("explicit_free_beta", False)),
             classifier_type=str(raw.get("classifier_type", "mlp")),
+            feature_projection_policy=str(raw.get("feature_projection_policy", "type_specific")),
             label_channel_prune_backtrack=raw.get("label_channel_prune_backtrack", False),
             label_channel_fusion=str(raw.get("label_channel_fusion", "linear")),
             multilabel_logit_norm=raw.get("multilabel_logit_norm", False),
@@ -2081,6 +2088,7 @@ EXTRA_DEFAULT_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "explicit_no_weight"), False),
     (("model", "explicit_free_beta"), False),
     (("model", "classifier_type"), "mlp"),
+    (("model", "feature_projection_policy"), "type_specific"),
     (("data", "wisp_stratified"), False),
     (("model", "label_channel_prune_backtrack"), False),
     (("model", "label_channel_fusion"), "linear"),

@@ -275,8 +275,10 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.record_activity = False                            # analysis hook (not used in training)
         self.last_activity: list[float] = []
         self.last_diag_stats: dict[str, float] = {}
-        self._layer_diag: list[tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * layers
-        self._path_diag: list[float] = [0.0] * self.num_path_layers
+        self.last_branch_gate: torch.Tensor | None = None
+        self._transport_norms: dict[int, float] = {}
+        self._layer_diag: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * layers
+        self._path_diag: list[tuple[float, float]] = [(0.0, 0.0)] * self.num_path_layers
 
     def scalar_parameters(self) -> list[nn.Parameter]:
         """Diffusion scalars `theta_alpha`, `theta_eta`, `theta_gamma` (10x LR, no weight decay).
@@ -427,6 +429,10 @@ class ExplicitPathSheafEncoder(nn.Module):
             else:
                 diag_mult = 1.0 - (1.0 / float(nodes.size(1))) if self.aug_degree else 1.0
             paths.append((nodes, (c_t, s_t), w_k, alpha_v, alpha_share))
+            with torch.no_grad():
+                self._transport_norms[int(edges.size(1))] = float(
+                    torch.sqrt(c_t[:, -1].pow(2) + s_t[:, -1].pow(2)).mean()
+                )
             wt = (scale * diag_mult) * w_k.unsqueeze(1).expand(-1, nodes.size(1), -1)  # [P, L+1, K]
             degree_scalar.index_add_(0, nodes.reshape(-1), wt.flatten(0, 1))
         return paths
@@ -479,6 +485,13 @@ class ExplicitPathSheafEncoder(nn.Module):
             else:
                 diag_mult = 1.0 - (1.0 / float(nodes.size(1))) if self.aug_degree else 1.0
             paths.append((nodes, t, w_k, alpha_v, alpha_share))
+            with torch.no_grad():
+                t_last = t[:, -1]
+                if ds == 1:
+                    tn = float(t_last.abs().mean())
+                else:
+                    tn = float((t_last.flatten(-2).norm(dim=-1) / math.sqrt(float(ds))).mean())
+                self._transport_norms[int(edges.size(1))] = tn
             wt = (w_k.view(-1, 1, k, 1, 1) * _gram(t)).flatten(0, 1)   # [P*(L+1), K, ds, ds]
             degree.index_add_(0, nodes.reshape(-1), scale * diag_mult * wt)
         return paths
@@ -730,12 +743,14 @@ class ExplicitPathSheafEncoder(nn.Module):
         delta, edge_normed, path_normed = self._delta_hat_parts(op, edge_index, xw, num_nodes)
         delta_flat = delta.reshape(num_nodes, self.d)
         eta = torch.sigmoid(layer.theta_eta)
-        out = (1.0 - alpha) * x + alpha * h0 - eta * layer.dropout(delta_flat)
+        eff_delta = eta * layer.dropout(delta_flat)
+        out = (1.0 - alpha) * x + alpha * h0 - eff_delta
         with torch.no_grad():
             e_rms = float(edge_normed.pow(2).mean().sqrt())
             p_rms = float(path_normed.pow(2).mean().sqrt())
             s_rms = float(out.pow(2).mean().sqrt())
-            self._layer_diag[index] = (e_rms, p_rms, s_rms)
+            eff_e_rms = float(eff_delta.pow(2).mean().sqrt())
+            self._layer_diag[index] = (e_rms, p_rms, s_rms, eff_e_rms)
         return out
 
     def _rel_1hop_term(self, h0: torch.Tensor, edge_index: torch.Tensor,
@@ -776,9 +791,13 @@ class ExplicitPathSheafEncoder(nn.Module):
         delta_path = self._delta_path_hat(op_path, yw, num_nodes)
         delta_flat = delta_path.reshape(num_nodes, self.d)
         eta = torch.sigmoid(layer.theta_eta)
-        out = (1.0 - alpha_path) * y + alpha_path * h0 - eta * layer.dropout(delta_flat)
+        eff_delta = eta * layer.dropout(delta_flat)
+        out = (1.0 - alpha_path) * y + alpha_path * h0 - eff_delta
         with torch.no_grad():
-            self._path_diag[index] = float(delta_path.pow(2).mean().sqrt())
+            self._path_diag[index] = (
+                float(delta_path.pow(2).mean().sqrt()),
+                float(eff_delta.pow(2).mean().sqrt()),
+            )
         return out
 
     def _rel_1hop_tokens(self, h0: torch.Tensor, edge_index: torch.Tensor,
@@ -855,6 +874,8 @@ class ExplicitPathSheafEncoder(nn.Module):
                 edge_type: torch.Tensor | None = None,
                 node_type: torch.Tensor | None = None) -> torch.Tensor:
         alpha = h0.new_zeros(()) if self.disable_anchor else torch.sigmoid(self.theta_alpha)
+        self.last_branch_gate = None
+        self._transport_norms = {}
         edge_groups = () if self.use_two_branch else tuple(groups)
         edge_weights = () if self.use_two_branch else tuple(weights)
         static_f_src: torch.Tensor | None = None
@@ -885,7 +906,7 @@ class ExplicitPathSheafEncoder(nn.Module):
             assert (self.path_layers_list is not None and self.theta_alpha_path is not None
                     and self.branch_norm_edge is not None and self.branch_norm_path is not None
                     and self.branch_gate is not None)
-            self._path_diag = [0.0] * self.num_path_layers
+            self._path_diag = [(0.0, 0.0)] * self.num_path_layers
             if has_paths:
                 alpha_path = h0.new_zeros(()) if self.disable_anchor else torch.sigmoid(self.theta_alpha_path)
                 p_states = [h0]
@@ -907,6 +928,7 @@ class ExplicitPathSheafEncoder(nn.Module):
                     w_branch = torch.softmax(self.branch_gate(gate_in), dim=-1)
                     z = w_branch[:, 0:1] * z_edge + w_branch[:, 1:2] * z_path
                     with torch.no_grad():
+                        self.last_branch_gate = w_branch[:, 1].detach()
                         two_branch_path_w_mean = float(w_branch[:, 1].mean())
         if self.readout_mode == "multi_view":
             assert (self.mv_norm_self is not None and self.mv_norm_edge is not None
@@ -943,9 +965,12 @@ class ExplicitPathSheafEncoder(nn.Module):
             z = self.final_norm(z)
         with torch.no_grad():
             e_mean = sum(d[0] for d in self._layer_diag) / float(self.num_layers)
-            p_mean = (sum(self._path_diag) / float(self.num_path_layers)
+            eff_e_mean = sum(d[3] for d in self._layer_diag) / float(self.num_layers)
+            p_mean = (sum(d[0] for d in self._path_diag) / float(self.num_path_layers)
                       if self.use_two_branch
                       else sum(d[1] for d in self._layer_diag) / float(self.num_layers))
+            eff_p_mean = (sum(d[1] for d in self._path_diag) / float(self.num_path_layers)
+                          if self.use_two_branch else 0.0)
             s_last = self._layer_diag[-1][2]
             z_rms = float(z.pow(2).mean().sqrt())
             z_norms = z.norm(dim=-1)
@@ -957,13 +982,17 @@ class ExplicitPathSheafEncoder(nn.Module):
                 "explicit_alpha": float(alpha),
                 "explicit_gamma_mean": gamma_mean,
                 "edge_update_rms": e_mean,
+                "effective_edge_update_rms": eff_e_mean,
                 "path_update_rms": p_mean,
+                "effective_path_update_rms": eff_p_mean,
                 "state_rms": s_last,
                 "z_rms": z_rms,
                 "z_norm_mean": float(z_norms.mean()),
                 "z_norm_max": float(z_norms.max()),
                 "beta_abs_sum_mean": float(betas.abs().sum(dim=0).mean()),
             }
+            for L, tn in sorted(self._transport_norms.items()):
+                diag[f"transport_norm_L{L}"] = tn
             if two_branch_path_w_mean is not None:
                 diag["two_branch_path_w_mean"] = two_branch_path_w_mean
             if self.rel_1hop_weights is not None:
