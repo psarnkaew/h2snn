@@ -164,11 +164,23 @@ def _threads(parallel_runs: int) -> int:
         cores = len(os.sched_getaffinity(0))
     except AttributeError:
         cores = os.cpu_count() or 4
-    return max(1, cores // max(1, parallel_runs))
+    per_run = max(1, cores // max(1, parallel_runs))
+    env_omp = os.environ.get("OMP_NUM_THREADS", "").strip()
+    if env_omp.isdigit() and int(env_omp) > 0:
+        return min(int(env_omp), per_run)
+    return min(8, per_run)
 
 
 def _launch(cfg_path: Path, log_path: Path, threads: int) -> subprocess.Popen:
-    env = dict(os.environ, OMP_NUM_THREADS=str(threads), MKL_NUM_THREADS=str(threads), WANDB_MODE="disabled")
+    t = str(threads)
+    env = dict(
+        os.environ,
+        OMP_NUM_THREADS=t,
+        MKL_NUM_THREADS=t,
+        OPENBLAS_NUM_THREADS=t,
+        NUMEXPR_NUM_THREADS=t,
+        WANDB_MODE="disabled",
+    )
     log = log_path.open("w", encoding="utf-8")
     return subprocess.Popen([sys.executable, str(PROJECT_ROOT / "scripts" / "train_h2snn.py"), "--config", str(cfg_path)],
                             cwd=str(PROJECT_ROOT), stdout=log, stderr=subprocess.STDOUT, env=env)
