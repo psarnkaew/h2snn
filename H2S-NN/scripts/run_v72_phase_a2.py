@@ -269,11 +269,13 @@ def replay_metrics_rows(rows: list[dict[str, Any]], *, best_epoch: int, smoothin
         "effective_edge_update_rms", "effective_path_update_rms",
         "edge_update_rms", "path_update_rms",
         "structural_residual_rms", "structural_residual_norm_rms",
+        "effective_structural_residual_rms", "structural_gate_value",
         "rel_1hop_rms", "rel_1hop_w_abs_mean",
         "edge_W_identity_deviation", "edge_W_frobenius_norm",
         "path_W_identity_deviation", "path_W_frobenius_norm",
-        "beta_abs_sum_mean", "two_branch_path_w_mean", "two_branch_ego_w_mean",
+        "beta_abs_sum_mean", "two_branch_path_w_mean", "two_branch_edge_w_mean", "two_branch_ego_w_mean",
         "target_path_gate_mean", "target_path_gate_std",
+        "target_edge_gate_mean", "target_ego_gate_mean", "target_structural_gate_mean",
         "transport_norm_L2", "transport_norm_L3", "transport_norm_L4",
         "explicit_alpha", "path_w_mean", "path_w_max",
     )
@@ -535,13 +537,17 @@ def main() -> None:
                     rec[f"paired_oracle_delta_vs_{ref_name}"] = statistics.mean(paired_oracle)
         arm_results[arm_name] = rec
         (arm_dir / f"{args.cell}__{arm_name}.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+        db0_str = (
+            f"{rec['paired_delta_vs_B0']*100:+.2f}pp"
+            if "paired_delta_vs_B0" in rec else "N/A"
+        )
         print(
             f"[SUMMARY] {args.cell} {arm_name}: "
             f"test={rec['test_mean']*100:.2f}+/-{rec['test_std']*100:.2f}% "
             f"oracle={rec['oracle_mean']*100:.2f}% regret={rec['regret_mean']*100:.2f}pp "
             f"s5l={rec['s5_loss_mean']*100:.2f}% "
             f"d_face={rec['delta_face_mean']*100:+.2f}pp "
-            f"dB0={rec.get('paired_delta_vs_B0', 0)*100:+.2f}pp "
+            f"dB0={db0_str} "
             f"params={rec['n_params']}/{rec['active_params']} ({rec['seconds']}s)",
             flush=True,
         )

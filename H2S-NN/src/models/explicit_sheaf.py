@@ -24,6 +24,7 @@ from torch.utils.checkpoint import checkpoint
 
 _EPS = 1e-4
 _MAP_TYPES = ("diag", "general2", "ortho2")
+_MAP_LEARNERS = ("edge_mlp", "relation_only")
 _PATH_TRANSPORTS = ("tanh", "unit")
 _PATH_MODES = ("full", "type_weighted", "holonomy")
 _READOUT_MODES = ("sum", "multi_view")
@@ -137,7 +138,8 @@ class ExplicitPathSheafEncoder(nn.Module):
                  num_node_types: int = 0, readout_mode: str = "sum",
                  rel_norm: bool = False, rel_norm_mode: str = "scalar",
                  no_weight: bool = False, free_beta: bool = False,
-                 path_residual: bool = False) -> None:
+                 path_residual: bool = False, path_res_gate: bool = False,
+                 path_res_gate_init: float = 0.25, map_learner: str = "edge_mlp") -> None:
         super().__init__()
         if layers < 1:
             raise ValueError(f"explicit_layers must be >= 1, got {layers}.")
@@ -177,8 +179,24 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.no_weight = bool(no_weight)
         self.free_beta = bool(free_beta)
         self.use_path_residual = bool(path_residual)
+        self.use_path_res_gate = bool(path_res_gate)
+        self.path_res_gate_init = float(path_res_gate_init)
+        self.map_learner = str(map_learner)
+        if self.map_learner not in _MAP_LEARNERS:
+            raise ValueError(f"explicit_map_learner must be one of {_MAP_LEARNERS}, got {self.map_learner!r}.")
+        if self.map_learner == "relation_only":
+            if self.map_type != "diag":
+                raise ValueError(
+                    f"explicit_map_learner='relation_only' currently supports map_type='diag' only, got {self.map_type!r}."
+                )
+            if self.num_relations < 1:
+                raise ValueError(f"explicit_map_learner='relation_only' requires num_relations >= 1, got {self.num_relations}.")
         if self.use_path_residual and not self.use_two_branch:
             raise ValueError("explicit_path_residual=True requires explicit_two_branch=True.")
+        if self.use_path_res_gate and not self.use_path_residual:
+            raise ValueError("explicit_path_res_gate=True requires explicit_path_residual=True.")
+        if not 0.0 < self.path_res_gate_init < 1.0:
+            raise ValueError(f"explicit_path_res_gate_init must be in (0, 1), got {self.path_res_gate_init!r}.")
         self.num_node_types = int(num_node_types)
         if self.rel_norm_mode not in ("scalar", "channel"):
             raise ValueError(f"explicit_rel_norm_mode must be 'scalar' or 'channel', got {self.rel_norm_mode!r}.")
@@ -193,7 +211,7 @@ class ExplicitPathSheafEncoder(nn.Module):
             nn.Parameter(torch.full((self.num_node_types,), math.log(math.expm1(1.0))))
             if self.path_mode == "type_weighted" else None
         )
-        # M3: one shared edge-map MLP across layers, recomputed dynamically from LN_t(X^t) at each layer.
+        # M3: shared edge-map MLP or pure relation-only restriction map table.
         hidden = int(edge_mlp_hidden_dim) if int(edge_mlp_hidden_dim) > 0 else min(128, d)
         if self.map_type == "ortho2":
             out = 2 * self.k                                    # one SO(2) angle per side per 2x2 block
@@ -201,10 +219,16 @@ class ExplicitPathSheafEncoder(nn.Module):
             out = 2 * d
         else:
             out = 8 * self.k                                    # two full 2x2 blocks per fact
-        self.edge_mlp = nn.Sequential(nn.Linear(2 * d + d_r, hidden), nn.GELU(), nn.Dropout(dropout),
-                                      nn.Linear(hidden, out))
-        nn.init.zeros_(self.edge_mlp[-1].weight)                # raw = 0 at init -> tanh(1 I) = 0.762 I
-        nn.init.zeros_(self.edge_mlp[-1].bias)
+        self.edge_mlp: nn.Sequential | None = None
+        self.rel_map_raw: nn.Parameter | None = None
+        if self.map_learner == "relation_only":
+            # Raw = 0 at init -> tanh(1.0 + 0) = 0.762 I, matching edge_mlp initialization.
+            self.rel_map_raw = nn.Parameter(torch.zeros(self.num_relations, out))
+        else:
+            self.edge_mlp = nn.Sequential(nn.Linear(2 * d + d_r, hidden), nn.GELU(), nn.Dropout(dropout),
+                                          nn.Linear(hidden, out))
+            nn.init.zeros_(self.edge_mlp[-1].weight)            # raw = 0 at init -> tanh(1 I) = 0.762 I
+            nn.init.zeros_(self.edge_mlp[-1].bias)
         shared_w = _make_layer_weight(d, w_rank, no_weight=self.no_weight) if (self.use_share_weight or self.no_weight) else None
         self.layers = nn.ModuleList([
             ExplicitLayer(d, dropout, shared_weight=shared_w, w_rank=w_rank,
@@ -232,6 +256,10 @@ class ExplicitPathSheafEncoder(nn.Module):
             self.theta_alpha_path = nn.Parameter(torch.tensor(math.log(alpha_init / (1.0 - alpha_init))))
             path_beta_rows = self.num_path_layers if self.use_path_residual else (self.num_path_layers + 1)
             self.path_layer_weights = nn.Parameter(torch.zeros(path_beta_rows, d))
+            self.theta_res_gate: nn.Parameter | None = (
+                nn.Parameter(torch.tensor(math.log(self.path_res_gate_init / (1.0 - self.path_res_gate_init))))
+                if (self.use_path_res_gate and self.readout_mode != "multi_view") else None
+            )
             if not (self.use_path_residual and self.readout_mode == "multi_view"):
                 self.branch_norm_edge = nn.LayerNorm(d)
                 self.branch_norm_path = nn.LayerNorm(d)
@@ -290,6 +318,8 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.last_activity: list[float] = []
         self.last_diag_stats: dict[str, float] = {}
         self.last_branch_gate: torch.Tensor | None = None
+        self.last_ego_gate: torch.Tensor | None = None
+        self.last_structural_gate: float | None = None
         self._transport_norms: dict[int, float] = {}
         self._layer_diag: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * layers
         self._path_diag: list[tuple[float, float]] = [(0.0, 0.0)] * self.num_path_layers
@@ -401,7 +431,8 @@ class ExplicitPathSheafEncoder(nn.Module):
         return th_src, th_tgt
 
     def maps(self, x_norm: torch.Tensor, edge_index: torch.Tensor, rel: torch.Tensor,
-             self_inverse: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+             self_inverse: torch.Tensor,
+             edge_type: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """`F_src, F_tgt` of every fact, `[E, K, ds, ds]`."""
         if self.map_type == "ortho2":
             th_src, th_tgt = self._angles(x_norm, edge_index, rel, self_inverse)
@@ -409,20 +440,32 @@ class ExplicitPathSheafEncoder(nn.Module):
                 c, s = torch.cos(th), torch.sin(th)
                 return torch.stack([torch.stack([c, -s], dim=-1), torch.stack([s, c], dim=-1)], dim=-2)
             return to_mat(th_src), to_mat(th_tgt)
-        u, v = edge_index[0], edge_index[1]
         shape = (-1, self.k, self.ds, self.ds)
         eye = torch.eye(self.ds, dtype=x_norm.dtype, device=x_norm.device)
 
         def blocks(raw: torch.Tensor) -> torch.Tensor:
             return torch.tanh(1.0 * eye + raw.reshape(shape))
 
-        both = self.edge_mlp(torch.cat([x_norm[u], x_norm[v], rel], dim=-1))
-        half = both.size(-1) // 2
-        f_src, f_tgt = blocks(both[:, :half]), blocks(both[:, half:])
-        if bool(self_inverse.any()):
-            idx = self_inverse.nonzero(as_tuple=True)[0]
-            swapped = self.edge_mlp(torch.cat([x_norm[v[idx]], x_norm[u[idx]], rel[idx]], dim=-1))
-            f_tgt = f_tgt.index_copy(0, idx, blocks(swapped[:, :half]))
+        if self.map_learner == "relation_only":
+            assert self.rel_map_raw is not None
+            if edge_type is None:
+                raise ValueError("explicit_map_learner='relation_only' requires edge_type in forward().")
+            both = self.rel_map_raw[edge_type]
+            half = both.size(-1) // 2
+            f_src, f_tgt = blocks(both[:, :half]), blocks(both[:, half:])
+            if bool(self_inverse.any()):
+                # Self-inverse relations share one symmetric diagonal map on both endpoints (orientation-invariant).
+                f_tgt = torch.where(self_inverse.view(-1, 1, 1, 1), f_src, f_tgt)
+        else:
+            assert self.edge_mlp is not None
+            u, v = edge_index[0], edge_index[1]
+            both = self.edge_mlp(torch.cat([x_norm[u], x_norm[v], rel], dim=-1))
+            half = both.size(-1) // 2
+            f_src, f_tgt = blocks(both[:, :half]), blocks(both[:, half:])
+            if bool(self_inverse.any()):
+                idx = self_inverse.nonzero(as_tuple=True)[0]
+                swapped = self.edge_mlp(torch.cat([x_norm[v[idx]], x_norm[u[idx]], rel[idx]], dim=-1))
+                f_tgt = f_tgt.index_copy(0, idx, blocks(swapped[:, :half]))
         if self.use_fixed_lphp and self.k >= 1:
             eye_e = eye.expand(f_src.size(0), self.ds, self.ds)
             f_src = f_src.clone()
@@ -560,7 +603,8 @@ class ExplicitPathSheafEncoder(nn.Module):
 
     def _operator(self, layer: ExplicitLayer, x_norm, edge_index, rel, self_inverse, groups, weights,
                   num_nodes, node_type: torch.Tensor | None = None,
-                  static_maps: tuple[torch.Tensor, torch.Tensor] | None = None):
+                  static_maps: tuple[torch.Tensor, torch.Tensor] | None = None,
+                  edge_type: torch.Tensor | None = None):
         """`(F_src, F_tgt, path terms, gamma, D^{-1/2})` of one layer from `LN_t(X^t)`."""
         gamma = nn.functional.softplus(layer.theta_gamma) if layer.theta_gamma is not None else x_norm.new_ones(())
         u, v = edge_index[0], edge_index[1]
@@ -580,7 +624,7 @@ class ExplicitPathSheafEncoder(nn.Module):
             degree_sc.index_add_(0, v, ones)
             paths = self._build_path_terms_ortho2(th_src, th_tgt, groups, weights, degree_sc, gamma, node_type=node_type)
             return (c_src, s_src), (c_tgt, s_tgt), paths, gamma, self._inv_sqrt_degree(degree_sc)
-        f_src, f_tgt = static_maps if static_maps is not None else self.maps(x_norm, edge_index, rel, self_inverse)
+        f_src, f_tgt = static_maps if static_maps is not None else self.maps(x_norm, edge_index, rel, self_inverse, edge_type=edge_type)
         if self.record_activity:  # read-only: mean |F - I| over facts, channels and both sides
             eye = torch.eye(self.ds, dtype=x_norm.dtype, device=x_norm.device)
             self.last_activity.append(float(((f_src - eye).abs().mean() + (f_tgt - eye).abs().mean()) / 2))
@@ -592,14 +636,15 @@ class ExplicitPathSheafEncoder(nn.Module):
 
     def _operator_path(self, x_norm, edge_index, rel, self_inverse, groups, weights, num_nodes,
                        node_type: torch.Tensor | None = None,
-                       static_maps: tuple[torch.Tensor, torch.Tensor] | None = None):
+                       static_maps: tuple[torch.Tensor, torch.Tensor] | None = None,
+                       edge_type: torch.Tensor | None = None):
         """Pure 2-cell path operator normalized by `D_path^{-1/2}` (decoupled 2-branch mode)."""
         if self.map_type == "ortho2":
             th_src, th_tgt = static_maps if static_maps is not None else self._angles(x_norm, edge_index, rel, self_inverse)
             degree_sc = x_norm.new_zeros((num_nodes, self.k))
             paths = self._build_path_terms_ortho2(th_src, th_tgt, groups, weights, degree_sc, 1.0, node_type=node_type)
             return paths, self._inv_sqrt_degree(degree_sc)
-        f_src, f_tgt = static_maps if static_maps is not None else self.maps(x_norm, edge_index, rel, self_inverse)
+        f_src, f_tgt = static_maps if static_maps is not None else self.maps(x_norm, edge_index, rel, self_inverse, edge_type=edge_type)
         degree = x_norm.new_zeros((num_nodes, self.k, self.ds, self.ds))
         paths = self._build_path_terms(f_src, f_tgt, groups, weights, degree, 1.0, node_type=node_type)
         return paths, self._inv_sqrt_degree(degree)
@@ -664,7 +709,7 @@ class ExplicitPathSheafEncoder(nn.Module):
                      + (c_tgt - 1.0).abs().mean() + s_tgt.abs().mean()) / 4.0
                 ))
         else:
-            f_src, f_tgt = static_maps if static_maps is not None else self.maps(x_norm, edge_index, rel, self_inverse)
+            f_src, f_tgt = static_maps if static_maps is not None else self.maps(x_norm, edge_index, rel, self_inverse, edge_type=edge_type)
             if self.record_activity:
                 eye = torch.eye(self.ds, dtype=x_norm.dtype, device=x_norm.device)
                 self.last_activity.append(float(((f_src - eye).abs().mean() + (f_tgt - eye).abs().mean()) / 2))
@@ -781,7 +826,7 @@ class ExplicitPathSheafEncoder(nn.Module):
                                          groups, weights, num_nodes, node_type=node_type, static_maps=static_maps)
         else:
             op = self._operator(layer, layer.norm(x), edge_index, rel, self_inverse, groups, weights,
-                                num_nodes, node_type=node_type, static_maps=static_maps)
+                                num_nodes, node_type=node_type, static_maps=static_maps, edge_type=edge_type)
         xw = layer.weight(x).reshape(num_nodes, self.k, self.ds)
         delta, edge_normed, path_normed = self._delta_hat_parts(op, edge_index, xw, num_nodes)
         delta_flat = delta.reshape(num_nodes, self.d)
@@ -836,12 +881,13 @@ class ExplicitPathSheafEncoder(nn.Module):
                     rel: torch.Tensor, self_inverse: torch.Tensor, groups, weights,
                     num_nodes: int, alpha_path: torch.Tensor, node_type: torch.Tensor | None = None,
                     static_f_src: torch.Tensor | None = None,
-                    static_f_tgt: torch.Tensor | None = None) -> torch.Tensor:
+                    static_f_tgt: torch.Tensor | None = None,
+                    edge_type: torch.Tensor | None = None) -> torch.Tensor:
         assert self.path_layers_list is not None
         layer = self.path_layers_list[index]
         static_maps = None if static_f_src is None else (static_f_src, static_f_tgt)
         op_path = self._operator_path(layer.norm(y), edge_index, rel, self_inverse, groups, weights,
-                                      num_nodes, node_type=node_type, static_maps=static_maps)
+                                      num_nodes, node_type=node_type, static_maps=static_maps, edge_type=edge_type)
         yw = layer.weight(y).reshape(num_nodes, self.k, self.ds)
         delta_path = self._delta_path_hat(op_path, yw, num_nodes)
         delta_flat = delta_path.reshape(num_nodes, self.d)
@@ -930,16 +976,20 @@ class ExplicitPathSheafEncoder(nn.Module):
                 node_type: torch.Tensor | None = None) -> torch.Tensor:
         alpha = h0.new_zeros(()) if self.disable_anchor else torch.sigmoid(self.theta_alpha)
         self.last_branch_gate = None
+        self.last_ego_gate = None
+        self.last_structural_gate = None
         self._transport_norms = {}
         edge_groups = () if self.use_two_branch else tuple(groups)
         edge_weights = () if self.use_two_branch else tuple(weights)
         static_f_src: torch.Tensor | None = None
         static_f_tgt: torch.Tensor | None = None
-        if self.use_static_maps:
+        if self.use_static_maps or self.map_learner == "relation_only":
             if self.map_type == "ortho2":
                 static_f_src, static_f_tgt = self._angles(self.layers[0].norm(h0), edge_index, rel, self_inverse)
             else:
-                static_f_src, static_f_tgt = self.maps(self.layers[0].norm(h0), edge_index, rel, self_inverse)
+                static_f_src, static_f_tgt = self.maps(
+                    self.layers[0].norm(h0), edge_index, rel, self_inverse, edge_type=edge_type
+                )
         states = [h0]
         x = h0
         for index in range(self.num_layers):
@@ -957,8 +1007,10 @@ class ExplicitPathSheafEncoder(nn.Module):
         z_path: torch.Tensor | None = None
         r_p: torch.Tensor | None = None
         r_p_norm: torch.Tensor | None = None
+        eff_r_p: torch.Tensor | None = None
         has_paths = bool(groups)
         two_branch_path_w_mean: float | None = None
+        two_branch_edge_w_mean: float | None = None
         two_branch_ego_w_mean: float | None = None
         if self.use_two_branch:
             assert self.path_layers_list is not None and self.theta_alpha_path is not None
@@ -971,7 +1023,7 @@ class ExplicitPathSheafEncoder(nn.Module):
                     p_groups, p_weights = tuple(groups), tuple(weights)
                     for index in range(self.num_path_layers):
                         p_args = (index, y, h0, edge_index, rel, self_inverse, p_groups, p_weights,
-                                  num_nodes, alpha_path, node_type, static_f_src, static_f_tgt)
+                                  num_nodes, alpha_path, node_type, static_f_src, static_f_tgt, edge_type)
                         if self.checkpointing and torch.is_grad_enabled():
                             y = checkpoint(self._path_layer, *p_args, use_reentrant=False)
                         else:
@@ -991,10 +1043,21 @@ class ExplicitPathSheafEncoder(nn.Module):
                     gate_in = torch.cat([self.branch_norm_edge(z_edge), self.branch_norm_path(h0)], dim=-1)
                     w_branch = torch.softmax(self.branch_gate(gate_in), dim=-1)
                     z_base = w_branch[:, 0:1] * z_edge + w_branch[:, 1:2] * h0
-                    z = z_base + r_p_norm
+                    if self.theta_res_gate is not None:
+                        g_r = torch.sigmoid(self.theta_res_gate)
+                        eff_r_p = g_r * r_p_norm
+                        g_r_val = float(g_r.detach())
+                    else:
+                        eff_r_p = r_p_norm
+                        g_r_val = 1.0
+                    z = z_base + eff_r_p
                     with torch.no_grad():
-                        self.last_branch_gate = w_branch[:, 1].detach()
+                        self.last_ego_gate = w_branch[:, 1].detach()
+                        self.last_structural_gate = g_r_val
+                        two_branch_edge_w_mean = float(w_branch[:, 0].mean())
                         two_branch_ego_w_mean = float(w_branch[:, 1].mean())
+                else:
+                    eff_r_p = r_p_norm
             else:
                 assert (self.branch_norm_edge is not None and self.branch_norm_path is not None
                         and self.branch_gate is not None)
@@ -1005,7 +1068,7 @@ class ExplicitPathSheafEncoder(nn.Module):
                     p_groups, p_weights = tuple(groups), tuple(weights)
                     for index in range(self.num_path_layers):
                         p_args = (index, y, h0, edge_index, rel, self_inverse, p_groups, p_weights,
-                                  num_nodes, alpha_path, node_type, static_f_src, static_f_tgt)
+                                  num_nodes, alpha_path, node_type, static_f_src, static_f_tgt, edge_type)
                         if self.checkpointing and torch.is_grad_enabled():
                             y = checkpoint(self._path_layer, *p_args, use_reentrant=False)
                         else:
@@ -1096,12 +1159,18 @@ class ExplicitPathSheafEncoder(nn.Module):
             if r_p is not None and r_p_norm is not None:
                 diag["structural_residual_rms"] = float(r_p.pow(2).mean().sqrt())
                 diag["structural_residual_norm_rms"] = float(r_p_norm.pow(2).mean().sqrt())
+                if eff_r_p is not None:
+                    diag["effective_structural_residual_rms"] = float(eff_r_p.pow(2).mean().sqrt())
             for L, tn in sorted(self._transport_norms.items()):
                 diag[f"transport_norm_L{L}"] = tn
             if two_branch_path_w_mean is not None:
                 diag["two_branch_path_w_mean"] = two_branch_path_w_mean
+            if two_branch_edge_w_mean is not None:
+                diag["two_branch_edge_w_mean"] = two_branch_edge_w_mean
             if two_branch_ego_w_mean is not None:
                 diag["two_branch_ego_w_mean"] = two_branch_ego_w_mean
+            if self.last_structural_gate is not None:
+                diag["structural_gate_value"] = float(self.last_structural_gate)
             if self.rel_1hop_weights is not None:
                 diag["rel_1hop_rms"] = rel_rms
                 diag["rel_1hop_w_abs_mean"] = float(self.rel_1hop_weights.abs().mean())

@@ -1503,6 +1503,9 @@ class ModelConfig:
     explicit_no_weight: bool = False
     explicit_free_beta: bool = False
     explicit_path_residual: bool = False
+    explicit_path_res_gate: bool = False
+    explicit_path_res_gate_init: float = 0.25
+    explicit_map_learner: str = "edge_mlp"
     classifier_type: str = "mlp"
     feature_projection_policy: str = "type_specific"
     label_channel_prune_backtrack: bool = False
@@ -1556,7 +1559,7 @@ class ModelConfig:
                      "explicit_disable_anchor", "explicit_two_branch", "explicit_rel_attn", "lp_l2_norm",
                      "explicit_aug_degree", "explicit_static_maps", "explicit_fixed_lphp",
                      "explicit_rel_norm", "explicit_no_weight", "explicit_free_beta",
-                     "explicit_path_residual",
+                     "explicit_path_residual", "explicit_path_res_gate",
                      "label_channel_prune_backtrack", "multilabel_logit_norm"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"model.{name} must be a boolean, got {getattr(self, name)!r}.")
@@ -1582,6 +1585,15 @@ class ModelConfig:
             raise ValueError(
                 "model.explicit_path_mode must be 'full', 'type_weighted', or 'holonomy', "
                 f"got {self.explicit_path_mode!r}."
+            )
+        if self.explicit_map_learner not in ("edge_mlp", "relation_only"):
+            raise ValueError(
+                f"model.explicit_map_learner must be 'edge_mlp' or 'relation_only', got {self.explicit_map_learner!r}."
+            )
+        if not 0.0 < float(self.explicit_path_res_gate_init) < 1.0:
+            raise ValueError(
+                "model.explicit_path_res_gate_init must be in (0, 1), "
+                f"got {self.explicit_path_res_gate_init!r}."
             )
         if self.explicit_readout_mode not in ("sum", "multi_view"):
             raise ValueError(
@@ -1612,6 +1624,15 @@ class ModelConfig:
             if self.explicit_path_residual and not self.explicit_two_branch:
                 raise ValueError(
                     "model.explicit_path_residual=True requires model.explicit_two_branch=True."
+                )
+            if self.explicit_path_res_gate and not self.explicit_path_residual:
+                raise ValueError(
+                    "model.explicit_path_res_gate=True requires model.explicit_path_residual=True."
+                )
+            if self.explicit_map_learner == "relation_only" and self.explicit_map_type != "diag":
+                raise ValueError(
+                    "model.explicit_map_learner='relation_only' currently supports explicit_map_type='diag' only, "
+                    f"got {self.explicit_map_type!r}."
                 )
             if self.arm not in ("full", "no_path_cells"):
                 raise ValueError("model.propagation explicit_anchored supports arm full and no_path_cells only, "
@@ -1732,6 +1753,9 @@ class ModelConfig:
             explicit_no_weight=bool(raw.get("explicit_no_weight", False)),
             explicit_free_beta=bool(raw.get("explicit_free_beta", False)),
             explicit_path_residual=raw.get("explicit_path_residual", False),
+            explicit_path_res_gate=raw.get("explicit_path_res_gate", False),
+            explicit_path_res_gate_init=float(raw.get("explicit_path_res_gate_init", 0.25)),
+            explicit_map_learner=str(raw.get("explicit_map_learner", "edge_mlp")),
             classifier_type=str(raw.get("classifier_type", "mlp")),
             feature_projection_policy=str(raw.get("feature_projection_policy", "type_specific")),
             label_channel_prune_backtrack=raw.get("label_channel_prune_backtrack", False),
@@ -2101,6 +2125,9 @@ EXTRA_DEFAULT_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "explicit_no_weight"), False),
     (("model", "explicit_free_beta"), False),
     (("model", "explicit_path_residual"), False),
+    (("model", "explicit_path_res_gate"), False),
+    (("model", "explicit_path_res_gate_init"), 0.25),
+    (("model", "explicit_map_learner"), "edge_mlp"),
     (("checkpoint_tie_break",), "none"),
     (("model", "classifier_type"), "mlp"),
     (("model", "feature_projection_policy"), "type_specific"),

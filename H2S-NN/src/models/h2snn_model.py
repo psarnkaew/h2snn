@@ -617,7 +617,10 @@ class H2SNN(nn.Module):
                 rel_norm_mode=model_config.explicit_rel_norm_mode,
                 no_weight=model_config.explicit_no_weight,
                 free_beta=model_config.explicit_free_beta,
-                path_residual=model_config.explicit_path_residual)
+                path_residual=model_config.explicit_path_residual,
+                path_res_gate=model_config.explicit_path_res_gate,
+                path_res_gate_init=model_config.explicit_path_res_gate_init,
+                map_learner=model_config.explicit_map_learner)
             self.explicit_path_dropout = nn.Dropout(model_config.explicit_layer_dropout)
             # M4: softplus base gate starts at 1.0 (not sigmoid(-0.693)=0.33), plus zero-init
             # per-channel modulator 2*sigmoid(U h_f + b)_c starting at 1.0 (in base-LR + WD group).
@@ -1047,6 +1050,16 @@ class H2SNN(nn.Module):
                     tg = self.explicit_encoder.last_branch_gate[tmask]
                     stats["target_path_gate_mean"] = float(tg.mean())
                     stats["target_path_gate_std"] = float(tg.std(unbiased=False))
+        if (self.explicit_encoder.last_ego_gate is not None
+                and node_type is not None and self.target_node_type_id is not None):
+            with torch.no_grad():
+                tmask = node_type == self.target_node_type_id
+                if bool(tmask.any()):
+                    eg = self.explicit_encoder.last_ego_gate[tmask]
+                    stats["target_ego_gate_mean"] = float(eg.mean())
+                    stats["target_edge_gate_mean"] = float((1.0 - eg).mean())
+                    if self.explicit_encoder.last_structural_gate is not None:
+                        stats["target_structural_gate_mean"] = float(self.explicit_encoder.last_structural_gate)
         self.last_path_stats = stats
         return z
 
