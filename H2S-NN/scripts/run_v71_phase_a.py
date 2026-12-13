@@ -179,6 +179,7 @@ def _eval_checkpoint_diagnostics(exp_dir: Path, device: str) -> dict[str, Any]:
     for k in range(1, max(1, int(cfg.data.eval_draws))):
         groups = build_node_classification_paths(
             config=cfg,
+            fact_layer=data.fact_layer,
             node_slices=data.node_slices,
             node_type=data.node_type,
             node_type_names=data.node_type_names,
