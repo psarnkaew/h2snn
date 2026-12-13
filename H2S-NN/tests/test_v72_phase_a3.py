@@ -217,6 +217,52 @@ class TestV72PhaseA3(unittest.TestCase):
                     self.assertEqual(cfg.optim.ema_decay, 0.0)
                 study.tell(tr, 0.5)
 
+    def test_unified_v72b_optuna_space_all_tasks(self) -> None:
+        import optuna
+        from scripts.run_h2snn_v5_optuna import apply_params_v6, arm_base, suggest_params
+
+        seen_walks: set[int] = set()
+        seen_transports: set[str] = set()
+        seen_label_modes: set[str] = set()
+        seen_ranks: set[int] = set()
+        for cell, task_type in (("acm", "node_classification"), ("dblp", "node_classification"),
+                                ("imdb", "node_classification"), ("imdb_ma", "link_prediction")):
+            raw_ctrl = {
+                "data": {"dataset_name": cell, "task_type": task_type, "root": "data"},
+                "model": {"propagation": "explicit_anchored"},
+                "optim": {"name": "adamw", "lr": 1e-3, "weight_decay": 1e-4},
+                "device": "cpu",
+            }
+            if task_type == "link_prediction":
+                raw_ctrl["data"]["target_relation"] = ["movie", "rel_2", "actor"]
+            base = arm_base(raw_ctrl, "unified_v72b")
+            study = optuna.create_study(direction="maximize", sampler=optuna.samplers.RandomSampler(seed=7))
+            for _ in range(30):
+                tr = study.ask()
+                p = suggest_params(tr, arm="unified_v72b", task_type=task_type, cell=cell)
+                resolved = apply_params_v6(base, p)
+                cfg = TrainConfig.from_dict(resolved)
+                self.assertEqual(cfg.model.explicit_map_learner, "edge_mlp")
+                seen_walks.add(cfg.data.wisp_walks_per_anchor)
+                seen_transports.add(cfg.model.explicit_path_transport)
+                seen_ranks.add(cfg.model.explicit_w_rank)
+                if task_type != "link_prediction":
+                    seen_label_modes.add(p["label_mode"])
+                    # Mutual exclusivity of label_reuse and label_channel_hops
+                    self.assertFalse(cfg.model.use_label_reuse and cfg.model.label_channel_hops > 0)
+                else:
+                    self.assertTrue(cfg.model.explicit_path_residual)
+                    self.assertEqual(cfg.optim.ema_decay, 0.0)
+                if cfg.model.explicit_path_residual and cfg.model.explicit_readout_mode == "sum":
+                    self.assertTrue(cfg.model.explicit_path_res_gate)
+                else:
+                    self.assertFalse(cfg.model.explicit_path_res_gate)
+                study.tell(tr, 0.5)
+        self.assertTrue({2, 4}.issubset(seen_walks), seen_walks)
+        self.assertEqual(seen_transports, {"tanh", "unit"})
+        self.assertIn(8, seen_ranks)
+        self.assertEqual(seen_label_modes, {"none", "reuse", "ch2", "ch3", "ch4"})
+
 
 if __name__ == "__main__":
     unittest.main()

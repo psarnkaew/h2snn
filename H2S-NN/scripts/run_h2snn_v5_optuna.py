@@ -58,7 +58,7 @@ from scripts.run_h2snn_v5_tuning import (  # noqa: E402
 from scripts.run_h2snn_wandb_tuning import load_raw_config  # noqa: E402
 from src.configs.config import TrainConfig  # noqa: E402
 
-ARMS = ("base", "dims", "two_branch", "two_branch_lc", "rel_attn", "full_v6", "unified_v61", "unified_v62", "unified_v63", "unified_v7", "unified_v72")
+ARMS = ("base", "dims", "two_branch", "two_branch_lc", "rel_attn", "full_v6", "unified_v61", "unified_v62", "unified_v63", "unified_v7", "unified_v72", "unified_v72b")
 ARM_FIXED: dict[str, dict[str, Any]] = {
     "base": {},
     "dims": {},
@@ -110,6 +110,22 @@ ARM_FIXED: dict[str, dict[str, Any]] = {
         "explicit_path_transport": "tanh",
         "explicit_path_mode": "full",
         "label_channel_hops": 0,
+        "label_mask_rate": 0.5,
+        "label_dropout": 0.2,
+    },
+    "unified_v72b": {
+        "explicit_two_branch": True,
+        "explicit_aug_degree": True,
+        "explicit_path_layers": 2,
+        "explicit_edge_mlp_hidden_dim": 64,
+        "face_mlp_hidden_dim": 64,
+        "d_r": 16,
+        "explicit_map_learner": "edge_mlp",
+        "featureless_init": "type_only",
+        "feature_projection_policy": "type_specific",
+        "explicit_path_mode": "full",
+        "label_channel_prune_backtrack": True,
+        "label_channel_fusion": "gated_fast",
         "label_mask_rate": 0.5,
         "label_dropout": 0.2,
     },
@@ -167,9 +183,9 @@ def arm_base(raw_control: dict[str, Any], arm: str, *, final_norm: bool = False)
         for section, values in fixed.items():
             raw.setdefault(section, {}).update(values)
     raw.setdefault("model", {}).update(ARM_FIXED[arm])
-    if arm in ("unified_v61", "unified_v62", "unified_v63", "unified_v7", "unified_v72") and lp:
+    if arm in ("unified_v61", "unified_v62", "unified_v63", "unified_v7", "unified_v72", "unified_v72b") and lp:
         raw.setdefault("data", {})["lp_mask_train_edges"] = True
-    if arm in ("unified_v7", "unified_v72"):
+    if arm in ("unified_v7", "unified_v72", "unified_v72b"):
         raw.setdefault("data", {})["wisp_stratified"] = True
     if final_norm:
         raw["model"]["explicit_final_norm"] = True
@@ -204,6 +220,10 @@ def apply_params_v6(raw_base: dict[str, Any], params: dict[str, Any]) -> dict[st
             p["explicit_no_weight"] = False
             p["explicit_share_weight"] = True
             p["explicit_w_rank"] = 0
+        elif wm_choice == "unshared_res_r8":
+            p["explicit_no_weight"] = False
+            p["explicit_share_weight"] = False
+            p["explicit_w_rank"] = 8
         elif wm_choice == "unshared_residual_half_rank":
             p["explicit_no_weight"] = False
             p["explicit_share_weight"] = False
@@ -214,6 +234,21 @@ def apply_params_v6(raw_base: dict[str, Any], params: dict[str, Any]) -> dict[st
             p["explicit_w_rank"] = 0
         else:
             raise ValueError(f"Unknown weight_mixing={wm_choice!r}")
+    lm_choice = p.pop("label_mode", None)
+    if lm_choice is not None:
+        if lm_choice == "none":
+            p["use_label_reuse"] = False
+            p["label_channel_hops"] = 0
+            p["label_channel_dropout"] = 0.0
+        elif lm_choice == "reuse":
+            p["use_label_reuse"] = True
+            p["label_channel_hops"] = 0
+            p["label_channel_dropout"] = 0.0
+        elif lm_choice in ("ch2", "ch3", "ch4"):
+            p["use_label_reuse"] = False
+            p["label_channel_hops"] = int(lm_choice[2:])
+        else:
+            raise ValueError(f"Unknown label_mode={lm_choice!r}")
     if "explicit_path_residual" in p:
         use_res = bool(p["explicit_path_residual"])
         readout_m = str(p.get("explicit_readout_mode", raw_base.get("model", {}).get("explicit_readout_mode", "sum")))
@@ -237,6 +272,54 @@ def apply_params_v6(raw_base: dict[str, Any], params: dict[str, Any]) -> dict[st
 
 
 def suggest_params(trial: optuna.Trial, *, arm: str, task_type: str, cell: str = "") -> dict[str, Any]:
+    if arm == "unified_v72b":
+        params: dict[str, Any] = {
+            "lr": trial.suggest_float("lr", 5e-5, 5e-2, log=True),
+            "weight_decay": trial.suggest_categorical(
+                "weight_decay", [0.0, 1e-5, 5e-5, 1e-4, 5e-4, 1e-3, 5e-3, 1e-2, 1e-1, 0.5, 0.8]
+            ),
+            "scalar_lr_scale": trial.suggest_categorical("scalar_lr_scale", [1.0, 5.0, 10.0, 20.0]),
+            "optim_scheduler": trial.suggest_categorical(
+                "optim_scheduler", ["none", "cosine", "cosine_restarts", "reduce_on_plateau"]
+            ),
+            "input_dropout": trial.suggest_float("input_dropout", 0.0, 0.92),
+            "encoder_dropout": trial.suggest_float("encoder_dropout", 0.0, 0.9),
+            "explicit_layer_dropout": trial.suggest_float("explicit_layer_dropout", 0.0, 0.75),
+            "d": trial.suggest_categorical("d", [32, 64, 128, 256]),
+            "node_bottleneck_dim": trial.suggest_categorical("node_bottleneck_dim", [0, 16, 32, 64]),
+            "explicit_layers": trial.suggest_categorical("explicit_layers", [2, 4, 6, 8, 10]),
+            "wisp_max_length": trial.suggest_categorical("wisp_max_length", [2, 3, 4]),
+            "wisp_walks_per_anchor": trial.suggest_categorical("wisp_walks_per_anchor", [2, 4, 8, 16, 32, 64]),
+            "resample_paths": trial.suggest_categorical("resample_paths", [False, True]),
+            "explicit_path_transport": trial.suggest_categorical("explicit_path_transport", ["tanh", "unit"]),
+            "weight_mixing": trial.suggest_categorical(
+                "weight_mixing", ["shared_dense", "unshared_res_r8", "unshared_residual_half_rank", "no_weight"]
+            ),
+            "explicit_free_beta": trial.suggest_categorical("explicit_free_beta", [False, True]),
+            "explicit_static_maps": trial.suggest_categorical("explicit_static_maps", [False, True]),
+            "explicit_fixed_lphp": trial.suggest_categorical("explicit_fixed_lphp", [False, True]),
+            "explicit_rel_norm_choice": trial.suggest_categorical("explicit_rel_norm_choice", ["off", "scalar", "channel"]),
+            "explicit_readout_mode": trial.suggest_categorical("explicit_readout_mode", ["sum", "multi_view"]),
+        }
+        if task_type != "link_prediction":
+            params["explicit_path_residual"] = trial.suggest_categorical("explicit_path_residual", [False, True])
+            params["explicit_map_type"] = trial.suggest_categorical("explicit_map_type", ["diag", "ortho2"])
+            params["ema_decay"] = trial.suggest_categorical("ema_decay", [0.0, 0.90, 0.95])
+            params["classifier_dropout"] = trial.suggest_float("classifier_dropout", 0.0, 0.85)
+            params["classifier_type"] = trial.suggest_categorical("classifier_type", ["mlp", "linear"])
+            lm = trial.suggest_categorical("label_mode", ["none", "reuse", "ch2", "ch3", "ch4"])
+            params["label_mode"] = lm
+            if lm.startswith("ch"):
+                params["label_channel_dropout"] = trial.suggest_float("label_channel_dropout", 0.0, 0.7)
+            if cell == "imdb":
+                params["multilabel_mode"] = trial.suggest_categorical("multilabel_mode", ["balanced", "logit_norm"])
+        else:
+            params["explicit_map_type"] = "diag"
+            params["explicit_path_residual"] = True
+            params["decoder_type"] = trial.suggest_categorical("decoder_type", ["dot", "distmult"])
+            params["lp_norm_mode"] = trial.suggest_categorical("lp_norm_mode", ["none", "layer_norm", "l2_norm"])
+            params["lp_logit_scale_init"] = trial.suggest_categorical("lp_logit_scale_init", [0.0, 2.0, 5.0, 10.0])
+        return params
     if arm == "unified_v72":
         params: dict[str, Any] = {
             "lr": trial.suggest_float("lr", 1e-4, 2e-2, log=True),
