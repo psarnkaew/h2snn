@@ -165,7 +165,11 @@ def _eval_checkpoint_diagnostics(exp_dir: Path, device: str) -> dict[str, Any]:
         dims = dims._replace(path_actions=True)
     model = H2SNN(cfg, dims).to(cfg.device)
     ckpt = torch.load(ckpt_path, map_location=cfg.device, weights_only=False)
-    state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+    state = (
+        ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt
+        else ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt
+        else ckpt
+    )
     model.load_state_dict(state)
     model.eval()
     n_params = sum(p.numel() for p in model.parameters())
