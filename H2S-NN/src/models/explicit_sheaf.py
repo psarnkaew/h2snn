@@ -139,7 +139,8 @@ class ExplicitPathSheafEncoder(nn.Module):
                  rel_norm: bool = False, rel_norm_mode: str = "scalar",
                  no_weight: bool = False, free_beta: bool = False,
                  path_residual: bool = False, path_res_gate: bool = False,
-                 path_res_gate_init: float = 0.25, map_learner: str = "edge_mlp") -> None:
+                 path_res_gate_init: float = 0.25, map_learner: str = "edge_mlp",
+                 residual_gate_mode: str = "legacy", clean_geometry: bool = False) -> None:
         super().__init__()
         if layers < 1:
             raise ValueError(f"explicit_layers must be >= 1, got {layers}.")
@@ -180,6 +181,13 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.free_beta = bool(free_beta)
         self.use_path_residual = bool(path_residual)
         self.use_path_res_gate = bool(path_res_gate)
+        if residual_gate_mode not in ("legacy", "global", "node"):
+            raise ValueError(f"Unknown residual gate mode {residual_gate_mode!r}.")
+        if residual_gate_mode != "legacy" and (not path_residual or path_res_gate):
+            raise ValueError("Choose one gate for a residual path branch.")
+        if clean_geometry and (not static_maps or map_learner != "edge_mlp"):
+            raise ValueError("Clean geometry requires static edge_mlp maps.")
+        self.clean_geometry = clean_geometry
         self.path_res_gate_init = float(path_res_gate_init)
         self.map_learner = str(map_learner)
         if self.map_learner not in _MAP_LEARNERS:
@@ -225,7 +233,8 @@ class ExplicitPathSheafEncoder(nn.Module):
             # Raw = 0 at init -> tanh(1.0 + 0) = 0.762 I, matching edge_mlp initialization.
             self.rel_map_raw = nn.Parameter(torch.zeros(self.num_relations, out))
         else:
-            self.edge_mlp = nn.Sequential(nn.Linear(2 * d + d_r, hidden), nn.GELU(), nn.Dropout(dropout),
+            map_dropout = 0.0 if clean_geometry else dropout
+            self.edge_mlp = nn.Sequential(nn.Linear(2 * d + d_r, hidden), nn.GELU(), nn.Dropout(map_dropout),
                                           nn.Linear(hidden, out))
             nn.init.zeros_(self.edge_mlp[-1].weight)            # raw = 0 at init -> tanh(1 I) = 0.762 I
             nn.init.zeros_(self.edge_mlp[-1].bias)
@@ -246,6 +255,10 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.branch_norm_edge: nn.LayerNorm | None = None
         self.branch_norm_path: nn.LayerNorm | None = None
         self.branch_gate: nn.Sequential | None = None
+        # Zero slopes preserve both the initial global gate and the RNG stream.
+        self.node_gate_weight = (
+            nn.Parameter(torch.zeros(1, 3 * d)) if residual_gate_mode == "node" else None
+        )
         if self.use_two_branch:
             shared_w_path = _make_layer_weight(d, w_rank, no_weight=self.no_weight) if (self.use_share_weight or self.no_weight) else None
             self.path_layers_list = nn.ModuleList([
@@ -258,7 +271,8 @@ class ExplicitPathSheafEncoder(nn.Module):
             self.path_layer_weights = nn.Parameter(torch.zeros(path_beta_rows, d))
             self.theta_res_gate: nn.Parameter | None = (
                 nn.Parameter(torch.tensor(math.log(self.path_res_gate_init / (1.0 - self.path_res_gate_init))))
-                if (self.use_path_res_gate and self.readout_mode != "multi_view") else None
+                if residual_gate_mode != "legacy" or (self.use_path_res_gate and self.readout_mode != "multi_view")
+                else None
             )
             if not (self.use_path_residual and self.readout_mode == "multi_view"):
                 self.branch_norm_edge = nn.LayerNorm(d)
@@ -320,6 +334,7 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.last_branch_gate: torch.Tensor | None = None
         self.last_ego_gate: torch.Tensor | None = None
         self.last_structural_gate: float | None = None
+        self.last_node_gate: torch.Tensor | None = None
         self._transport_norms: dict[int, float] = {}
         self._layer_diag: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * layers
         self._path_diag: list[tuple[float, float]] = [(0.0, 0.0)] * self.num_path_layers
@@ -970,25 +985,43 @@ class ExplicitPathSheafEncoder(nn.Module):
             onehop_mass = float(attn[:, len(branch_tokens):].sum(dim=-1).mean())
         return z, ctx_rms, onehop_mass
 
+    def _gate_residual(self, h0: torch.Tensor, edge: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        if self.theta_res_gate is None:
+            if self.readout_mode != "multi_view":
+                self.last_structural_gate = 1.0
+            return residual
+        logits = self.theta_res_gate
+        if self.node_gate_weight is not None:
+            features = torch.cat((nn.functional.layer_norm(h0, (self.d,)),
+                                  nn.functional.layer_norm(edge, (self.d,)), residual), dim=-1)
+            logits = logits + nn.functional.linear(features, self.node_gate_weight)
+        gate = torch.sigmoid(logits)
+        if self.node_gate_weight is not None:
+            self.last_node_gate = gate.detach().squeeze(-1)
+        self.last_structural_gate = float(gate.detach().mean())
+        return gate * residual
+
     def forward(self, h0: torch.Tensor, edge_index: torch.Tensor, rel: torch.Tensor,
                 self_inverse: torch.Tensor, groups, weights, num_nodes: int,
                 edge_type: torch.Tensor | None = None,
-                node_type: torch.Tensor | None = None) -> torch.Tensor:
+                node_type: torch.Tensor | None = None, geometry_h0: torch.Tensor | None = None) -> torch.Tensor:
         alpha = h0.new_zeros(()) if self.disable_anchor else torch.sigmoid(self.theta_alpha)
         self.last_branch_gate = None
         self.last_ego_gate = None
         self.last_structural_gate = None
+        self.last_node_gate = None
         self._transport_norms = {}
         edge_groups = () if self.use_two_branch else tuple(groups)
         edge_weights = () if self.use_two_branch else tuple(weights)
         static_f_src: torch.Tensor | None = None
         static_f_tgt: torch.Tensor | None = None
         if self.use_static_maps or self.map_learner == "relation_only":
+            map_input = self.layers[0].norm(h0 if geometry_h0 is None else geometry_h0)
             if self.map_type == "ortho2":
-                static_f_src, static_f_tgt = self._angles(self.layers[0].norm(h0), edge_index, rel, self_inverse)
+                static_f_src, static_f_tgt = self._angles(map_input, edge_index, rel, self_inverse)
             else:
                 static_f_src, static_f_tgt = self.maps(
-                    self.layers[0].norm(h0), edge_index, rel, self_inverse, edge_type=edge_type
+                    map_input, edge_index, rel, self_inverse, edge_type=edge_type
                 )
         states = [h0]
         x = h0
@@ -1036,28 +1069,19 @@ class ExplicitPathSheafEncoder(nn.Module):
                 else:
                     r_p = torch.zeros_like(h0)
                     r_p_norm = torch.zeros_like(h0)
-                z_path = r_p_norm
+                eff_r_p = self._gate_residual(h0, z_edge, r_p_norm)
+                z_path = eff_r_p
                 if self.readout_mode != "multi_view":
                     assert (self.branch_norm_edge is not None and self.branch_norm_path is not None
                             and self.branch_gate is not None)
                     gate_in = torch.cat([self.branch_norm_edge(z_edge), self.branch_norm_path(h0)], dim=-1)
                     w_branch = torch.softmax(self.branch_gate(gate_in), dim=-1)
                     z_base = w_branch[:, 0:1] * z_edge + w_branch[:, 1:2] * h0
-                    if self.theta_res_gate is not None:
-                        g_r = torch.sigmoid(self.theta_res_gate)
-                        eff_r_p = g_r * r_p_norm
-                        g_r_val = float(g_r.detach())
-                    else:
-                        eff_r_p = r_p_norm
-                        g_r_val = 1.0
                     z = z_base + eff_r_p
                     with torch.no_grad():
                         self.last_ego_gate = w_branch[:, 1].detach()
-                        self.last_structural_gate = g_r_val
                         two_branch_edge_w_mean = float(w_branch[:, 0].mean())
                         two_branch_ego_w_mean = float(w_branch[:, 1].mean())
-                else:
-                    eff_r_p = r_p_norm
             else:
                 assert (self.branch_norm_edge is not None and self.branch_norm_path is not None
                         and self.branch_gate is not None)
@@ -1089,8 +1113,8 @@ class ExplicitPathSheafEncoder(nn.Module):
                     and self.mv_drop is not None and self.mv_proj is not None)
             if self.use_two_branch:
                 if self.use_path_residual:
-                    assert r_p_norm is not None
-                    p_view = r_p_norm
+                    assert eff_r_p is not None
+                    p_view = eff_r_p
                 else:
                     assert self.mv_norm_path is not None
                     p_view = self.mv_norm_path(z_path) if z_path is not None else torch.zeros_like(h0)
@@ -1171,6 +1195,8 @@ class ExplicitPathSheafEncoder(nn.Module):
                 diag["two_branch_ego_w_mean"] = two_branch_ego_w_mean
             if self.last_structural_gate is not None:
                 diag["structural_gate_value"] = float(self.last_structural_gate)
+            if self.last_node_gate is not None:
+                diag["structural_gate_std"] = float(self.last_node_gate.std(unbiased=False))
             if self.rel_1hop_weights is not None:
                 diag["rel_1hop_rms"] = rel_rms
                 diag["rel_1hop_w_abs_mean"] = float(self.rel_1hop_weights.abs().mean())

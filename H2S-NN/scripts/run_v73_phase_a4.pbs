@@ -1,0 +1,45 @@
+#!/bin/bash
+#PBS -q rt_HF
+#PBS -l select=1
+#PBS -l walltime=00:25:00
+#PBS -j oe
+#PBS -N v73_a4
+set -eo pipefail
+. ~/miniforge3/etc/profile.d/conda.sh
+conda activate h2snn-b
+set -u
+cd ~/h2snn-runs/h2snn-v73/H2S-NN
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 WANDB_MODE=disabled
+out="$HOME/h2snn-out/v73_phase_a4"
+mkdir -p "$out/logs"
+echo "START $(date -Is) host=$(hostname) job=$PBS_JOBID sha=$(cat REVISION)"
+nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
+args=(--out "$out" --refs "$HOME/h2snn-out/v72_phase_a2" "$HOME/h2snn-out/v72_phase_a3")
+pids=()
+# Two ACM seeds on one GPU, the third seed plus three DBLP seeds on another.
+for i in 0 1 2 3; do
+    arm="D$((i+1))"
+    (
+        export CUDA_VISIBLE_DEVICES="$i"
+        python scripts/run_v73_phase_a4.py "${args[@]}" --arms "$arm" --cell acm --seeds 0 1 --seed_only
+    ) >"$out/logs/${arm}_01.log" 2>&1 &
+    pids+=("$!")
+    (
+        export CUDA_VISIBLE_DEVICES="$((i+4))"
+        python scripts/run_v73_phase_a4.py "${args[@]}" --arms "$arm" --cell acm --seeds 2 --seed_only
+        python scripts/run_v73_phase_a4.py "${args[@]}" --arms "$arm" --cell dblp
+    ) >"$out/logs/${arm}_2_dblp.log" 2>&1 &
+    pids+=("$!")
+done
+rc=0
+for pid in "${pids[@]}"; do
+    wait "$pid" || rc=1
+done
+if (( rc != 0 )); then
+    echo "One or more shards failed. Inspect logs before resuming."
+    exit 1
+fi
+for cell in acm dblp; do
+    python scripts/run_v73_phase_a4.py "${args[@]}" --cell "$cell" --report_only
+done
+echo "END $(date -Is)"

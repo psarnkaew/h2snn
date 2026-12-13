@@ -126,6 +126,8 @@ PARAM_PATHS: dict[str, tuple[str, str, type]] = {
     "explicit_free_beta": ("model", "explicit_free_beta", bool),
     "explicit_path_residual": ("model", "explicit_path_residual", bool),
     "explicit_path_res_gate": ("model", "explicit_path_res_gate", bool),
+    "explicit_residual_gate_mode": ("model", "explicit_residual_gate_mode", str),
+    "explicit_clean_geometry": ("model", "explicit_clean_geometry", bool),
     "explicit_path_res_gate_init": ("model", "explicit_path_res_gate_init", float),
     "explicit_map_learner": ("model", "explicit_map_learner", str),
     "ema_decay": ("optim", "ema_decay", float),

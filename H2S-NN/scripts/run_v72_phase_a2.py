@@ -276,6 +276,7 @@ def replay_metrics_rows(rows: list[dict[str, Any]], *, best_epoch: int, smoothin
         "beta_abs_sum_mean", "two_branch_path_w_mean", "two_branch_edge_w_mean", "two_branch_ego_w_mean",
         "target_path_gate_mean", "target_path_gate_std",
         "target_edge_gate_mean", "target_ego_gate_mean", "target_structural_gate_mean",
+        "structural_gate_std", "target_structural_gate_std",
         "transport_norm_L2", "transport_norm_L3", "transport_norm_L4",
         "explicit_alpha", "path_w_mean", "path_w_max",
     )

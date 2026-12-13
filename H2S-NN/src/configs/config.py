@@ -1504,6 +1504,8 @@ class ModelConfig:
     explicit_free_beta: bool = False
     explicit_path_residual: bool = False
     explicit_path_res_gate: bool = False
+    explicit_residual_gate_mode: str = "legacy"
+    explicit_clean_geometry: bool = False
     explicit_path_res_gate_init: float = 0.25
     explicit_map_learner: str = "edge_mlp"
     classifier_type: str = "mlp"
@@ -1559,7 +1561,7 @@ class ModelConfig:
                      "explicit_disable_anchor", "explicit_two_branch", "explicit_rel_attn", "lp_l2_norm",
                      "explicit_aug_degree", "explicit_static_maps", "explicit_fixed_lphp",
                      "explicit_rel_norm", "explicit_no_weight", "explicit_free_beta",
-                     "explicit_path_residual", "explicit_path_res_gate",
+                     "explicit_path_residual", "explicit_path_res_gate", "explicit_clean_geometry",
                      "label_channel_prune_backtrack", "multilabel_logit_norm"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"model.{name} must be a boolean, got {getattr(self, name)!r}.")
@@ -1586,6 +1588,18 @@ class ModelConfig:
                 "model.explicit_path_mode must be 'full', 'type_weighted', or 'holonomy', "
                 f"got {self.explicit_path_mode!r}."
             )
+        if self.explicit_residual_gate_mode not in ("legacy", "global", "node"):
+            raise ValueError("explicit_residual_gate_mode must be legacy, global or node.")
+        if self.explicit_residual_gate_mode != "legacy":
+            if self.propagation != "explicit_anchored" or not self.explicit_path_residual:
+                raise ValueError("Structural gates require explicit_anchored with explicit_path_residual.")
+            if self.explicit_path_res_gate:
+                raise ValueError("Use only one structural gate setting.")
+        if self.explicit_clean_geometry and (
+            self.propagation != "explicit_anchored" or not self.explicit_static_maps
+            or self.explicit_map_learner != "edge_mlp"
+        ):
+            raise ValueError("explicit_clean_geometry requires explicit_anchored with static edge_mlp maps.")
         if self.explicit_map_learner not in ("edge_mlp", "relation_only"):
             raise ValueError(
                 f"model.explicit_map_learner must be 'edge_mlp' or 'relation_only', got {self.explicit_map_learner!r}."
@@ -1754,6 +1768,8 @@ class ModelConfig:
             explicit_free_beta=bool(raw.get("explicit_free_beta", False)),
             explicit_path_residual=raw.get("explicit_path_residual", False),
             explicit_path_res_gate=raw.get("explicit_path_res_gate", False),
+            explicit_residual_gate_mode=raw.get("explicit_residual_gate_mode", "legacy"),
+            explicit_clean_geometry=raw.get("explicit_clean_geometry", False),
             explicit_path_res_gate_init=float(raw.get("explicit_path_res_gate_init", 0.25)),
             explicit_map_learner=str(raw.get("explicit_map_learner", "edge_mlp")),
             classifier_type=str(raw.get("classifier_type", "mlp")),
@@ -2126,6 +2142,8 @@ EXTRA_DEFAULT_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "explicit_free_beta"), False),
     (("model", "explicit_path_residual"), False),
     (("model", "explicit_path_res_gate"), False),
+    (("model", "explicit_residual_gate_mode"), "legacy"),
+    (("model", "explicit_clean_geometry"), False),
     (("model", "explicit_path_res_gate_init"), 0.25),
     (("model", "explicit_map_learner"), "edge_mlp"),
     (("checkpoint_tie_break",), "none"),

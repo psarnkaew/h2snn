@@ -288,7 +288,7 @@ class TypeSpecificNodeEncoder(nn.Module):
     def forward(self, x: torch.Tensor, node_type: torch.Tensor,
                 global_node_id: torch.Tensor | None = None,
                 structural: torch.Tensor | None = None,
-                label_full: torch.Tensor | None = None) -> torch.Tensor:
+                label_full: torch.Tensor | None = None, *, clean: bool = False) -> torch.Tensor:
         """`global_node_id` (Part MB, MB1): each row's node id in the whole graph, for a batch of
         scopes; featureless types then read the embedding row of that id. None: rows are the
         node ids (full batch)."""
@@ -305,7 +305,7 @@ class TypeSpecificNodeEncoder(nn.Module):
                 # Feature matrices are zero-padded on the right to a shared width, so a
                 # type's real attributes are always the prefix columns [0, d_t).
                 features = x[mask][:, :type_dim]
-                if self.input_dropout > 0.0:  # card 23 C1; skipped at 0 (no RNG drawn)
+                if self.input_dropout > 0.0 and not clean:
                     features = F.dropout(features, self.input_dropout, training=self.training)
                 encoded = self.encoders[node_type_id](features)
             else:
@@ -324,17 +324,18 @@ class TypeSpecificNodeEncoder(nn.Module):
                 elif self.featureless_init == "hybrid_d3":  # v4-lean D
                     if structural is None:
                         raise ValueError("featureless_init hybrid_d3 needs the structural features.")
-                    if self.emb_dropout > 0.0:  # skipped at 0 (no RNG drawn)
+                    if self.emb_dropout > 0.0 and not clean:
                         embedded = F.dropout(embedded, self.emb_dropout, training=self.training)
                     encoded = self.encoders[node_type_id](structural[mask]).to(x.dtype) + embedded
                 else:
                     encoded = embedded
             encoded = encoded + self.type_embeddings.weight[node_type_id]
             hidden[mask] = self.activation(encoded)
-        hidden = self.dropout(hidden)
+        if not clean:
+            hidden = self.dropout(hidden)
         if self.label_encoder is not None and label_full is not None:  # v4-lean B, after `encoder_dropout`
             label_signal = self.label_encoder(label_full).to(x.dtype)
-            if self.label_dropout > 0.0:  # skipped at 0 (no RNG drawn)
+            if self.label_dropout > 0.0 and not clean:
                 label_signal = F.dropout(label_signal, self.label_dropout, training=self.training)
             hidden = hidden + label_signal
         return hidden

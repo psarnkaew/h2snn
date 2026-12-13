@@ -620,6 +620,8 @@ class H2SNN(nn.Module):
                 path_residual=model_config.explicit_path_residual,
                 path_res_gate=model_config.explicit_path_res_gate,
                 path_res_gate_init=model_config.explicit_path_res_gate_init,
+                residual_gate_mode=model_config.explicit_residual_gate_mode,
+                clean_geometry=model_config.explicit_clean_geometry,
                 map_learner=model_config.explicit_map_learner)
             self.explicit_path_dropout = nn.Dropout(model_config.explicit_layer_dropout)
             # M4: softplus base gate starts at 1.0 (not sigmoid(-0.693)=0.33), plus zero-init
@@ -836,12 +838,14 @@ class H2SNN(nn.Module):
     # ------------------------------------------------------------------ inputs
     def encode_nodes(self, x: torch.Tensor, node_type: torch.Tensor,
                      global_node_id: torch.Tensor | None = None,
-                     label_full: torch.Tensor | None = None) -> torch.Tensor:
+                     label_full: torch.Tensor | None = None, *, clean: bool = False) -> torch.Tensor:
         """`h0`. `global_node_id` (Part MB): rows of a batch of scopes -> node ids of the whole
         graph, for the per-node embeddings of featureless types; None in full batch. `label_full` (v4-lean
         B): `[N, num_classes]` visible label rows (None = no label input)."""
         if self.node_encoder is not None:
-            extra: dict[str, torch.Tensor] = {}
+            extra: dict[str, torch.Tensor | bool] = {}
+            if clean:
+                extra["clean"] = True
             if self.hybrid:
                 extra["structural"] = self._structural_inputs()
             if label_full is not None:
@@ -966,8 +970,14 @@ class H2SNN(nn.Module):
         if self.explicit:
             # M5: supports both full-batch and disjoint minibatch local scopes (`encode_nodes` above
             # already maps `global_node_id`, and each scope in a batch is a disjoint subgraph).
+            # Reuse encoder weights and the same visible label rows. Only static restriction
+            # maps see clean features. Face weights, signal and anchors retain training dropout.
+            assert self.explicit_encoder is not None
+            geometry_h0 = None
+            if self.explicit_encoder.clean_geometry and self.training and self.node_encoder is not None:
+                geometry_h0 = self.encode_nodes(x, node_type, global_node_id, label_full=label_full, clean=True)
             z = self._encode_explicit(h0, edge_index, edge_type, face_groups, num_nodes,
-                                      node_type=node_type)
+                                      node_type=node_type, geometry_h0=geometry_h0)
             self._record_type_spread(z, fl_mask)
             return EncodedState(h0=h0, x_star=z, representation=z, operator=None)
         anchor_weights: torch.Tensor | None = None
@@ -1000,7 +1010,8 @@ class H2SNN(nn.Module):
     # ------------------------------------------------------------------ v5 explicit encoder
     def _encode_explicit(self, h0: torch.Tensor, edge_index: torch.Tensor, edge_type: torch.Tensor,
                          face_groups: tuple[FaceGroup, ...], num_nodes: int,
-                         node_type: torch.Tensor | None = None) -> torch.Tensor:
+                         node_type: torch.Tensor | None = None,
+                         geometry_h0: torch.Tensor | None = None) -> torch.Tensor:
         """`Z` of the explicit multi-layer path-sheaf encoder. M4 channel-wise non-vanishing face
         weights `w_{f,c} = m_f * clamp(softplus(g_scalar(h_f)), max=10) * 2*sigmoid(U h_f + b)_c`
         of shape `[P, K]`; none under arm `no_path_cells`."""
@@ -1040,7 +1051,7 @@ class H2SNN(nn.Module):
         if self.self_inverse_relations:
             self_inverse[list(self.self_inverse_relations)] = True
         z = self.explicit_encoder(h0, edge_index, rel, self_inverse[edge_type], groups, weights,
-                                  num_nodes, edge_type=edge_type, node_type=node_type)
+                                  num_nodes, edge_type=edge_type, node_type=node_type, geometry_h0=geometry_h0)
         stats.update(self.explicit_encoder.last_diag_stats)
         if (self.explicit_encoder.last_branch_gate is not None
                 and node_type is not None and self.target_node_type_id is not None):
@@ -1058,8 +1069,18 @@ class H2SNN(nn.Module):
                     eg = self.explicit_encoder.last_ego_gate[tmask]
                     stats["target_ego_gate_mean"] = float(eg.mean())
                     stats["target_edge_gate_mean"] = float((1.0 - eg).mean())
-                    if self.explicit_encoder.last_structural_gate is not None:
+        if (self.explicit_encoder.last_structural_gate is not None
+                and node_type is not None and self.target_node_type_id is not None):
+            with torch.no_grad():
+                tmask = node_type == self.target_node_type_id
+                if bool(tmask.any()):
+                    if self.explicit_encoder.last_node_gate is None:
                         stats["target_structural_gate_mean"] = float(self.explicit_encoder.last_structural_gate)
+                        stats["target_structural_gate_std"] = 0.0
+                    else:
+                        gate = self.explicit_encoder.last_node_gate[tmask]
+                        stats["target_structural_gate_mean"] = float(gate.mean())
+                        stats["target_structural_gate_std"] = float(gate.std(unbiased=False))
         self.last_path_stats = stats
         return z
 
