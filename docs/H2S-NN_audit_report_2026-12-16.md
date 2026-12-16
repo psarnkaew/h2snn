@@ -14,7 +14,7 @@ UNVERIFIED.
 | M | "Numbers far too low" on oag-*, ogbn-mag | **metric** | oag-cs has **3,514 venue classes** (1,314 present in val, 1,216 in test), not 22; Macro-F1 over ~1,300 classes is 2–9 % for every method, including H2GB's own models; our accuracy reproduces H2GB (VERIFIED-RUN) | report H2GB's metric (accuracy; F1 of class 1 on IEEE-CIS-G, PDNS) next to Macro-F1 | none (table decision, §6) |
 | 2.1 | IEEE-CIS-G H2SGNN, HetSheaf predict all-negative | **data pipeline x baseline** (not the class weights) | H2GB's IEEE transform `NormalizeFeatures` turns the z-scored 4,785-d transaction features into near-constant rows (every value in [1.6e-4, 4.4e-4], column std 8e-8); a weighted linear probe on them predicts all-negative, on the same features z-scored it reaches Macro-F1 0.73. H2SGNN and HetSheaf have no input normalisation; with the target features z-scored both learn at once (VERIFIED-RUN) | standardise the target features of IEEE-CIS-G (train statistics) before H2SGNN / HetSheaf | A1 |
 | 2.2 | HetSheaf near chance on oag-cs, oag-eng; low on ogbn-mag, H-Pokec | **bug in our adaptation** | our H2GB path applies HetSheaf's HGB chain, incl. `NormalizeFeatures` (shift by the global minimum, divide by the row sum), to H2GB's dense embeddings: oag-cs paper features go from signal ratio 0.64 to 0.0026 (field 6e-5); a linear probe on the chain's output predicts one class (VERIFIED-RUN) | drop `NormalizeFeatures` from the chain on the H2GB datasets (keep `Constant`, `ToUndirected`, self-loop and duplicate removal) | A1 |
-| 2.3 | HiNormer collapses (oag-cs 3/5 finals, oag-eng 4/5 stop at epoch 41) | **baseline does not suit the task + protocol** | (a) HINormer's L2-normalised output (`l2norm` default True) bounds every logit to [-1, 1]: with 3,514 classes the softmax stays near uniform (loss 8.11 at epoch 1 vs log 3514 = 8.16; spread of the logits 0.49), so learning is very slow; (b) patience 40 counts from epoch 0 on a Macro-F1 that does not move while the prediction is one constant class, so a seed that has not left the plateau by epoch 41 stops there (VERIFIED-RUN, VERIFIED-CODE) | min-epoch rule before patience (all tuned H2GB NC finals) and rerun the stopped finals; optionally `l2norm` as a search axis | A2 |
+| 2.3 | HiNormer collapses (oag-cs 3/5 finals, oag-eng 4/5 stop at epoch 41) | **baseline does not suit the task + protocol** | (a) HINormer's L2-normalised output (`l2norm` default True) bounds every logit to [-1, 1]: with 3,514 classes the softmax stays near uniform (loss 8.11 at epoch 1 vs log 3514 = 8.16; spread of the logits 0.49), so learning is very slow; (b) patience 40 counts from epoch 0 on a Macro-F1 that does not move while the prediction is one constant class, so a seed that has not left the plateau by epoch 41 stops there (VERIFIED-RUN, VERIFIED-CODE) | while a run has not improved once, do not stop it before epoch 200 (every H2GB NC run, H2S-NN included); rerun the 7 stopped finals; `l2norm` axis only with a re-tune (not recommended) | A2 |
 | 2.4 | Tuned vs published budgets differ | protocol (stated, not a bug) | tuned: AdamW, no schedule, 500 epochs, patience 40; published: H2GB yaml (cosine, no early stop, 500). Both caps bind on several cells | none before the deadline; one appendix sentence | none |
 | 2.5 | SeHGNN, Hetero²Net, PSHGCN, CSNN, ChebNetII, H2SGNN on oag/mag/Pokec | no defect found | they learn (accuracy between H2GB's GCN and R-GCN on oag-cs); HAN published reproduces H2GB | none | none |
 | 3 | MAGNN LP ACM P–P: seed 0 AUROC 1.000 | **bug in our adaptation (evaluation)**; mechanism VERIFIED-CODE, the perfect state not reproduced in 3 reruns, `gpu_1` replay pending (§5) | MAGNN's inter-meta-path attention averages over the nodes of one forward call (`base_MAGNN.py:239`), and our LP loop scores all positives in one call and all negatives in another, at training and at evaluation; a score can then depend on which call a pair is in, not on the pair. HGB's own MAGNN test scores one mixed, label-blind list | score positives and negatives in the same call (mixed, random order) at evaluation; rerun MAGNN LP | A3 |
@@ -27,13 +27,13 @@ cards A1, A2, A3 (`docs/H2S-NN_audit_card_1.md`, `_2.md`, `_3.md`). Draft spec t
   with 1,314, test 27,243 with 1,216; the largest class is 2.2 % of train, 4.8 % of val (VERIFIED-RUN `feat.jsonl`, `classes`).
   The ops note "chance 4.5 % for 22 classes" is wrong: there are not 22 classes.
 - Our Macro-F1 averages over the classes present in the split (`src/baselines/metrics.py:98-100`); with ~1,300 mostly tiny
-  classes it is 2–9 % for every model, also H2GB's best (H2G-former oag-cs: accuracy 28.7, Macro-F1 9.4; our published-config
+  classes it is at most 9 % for every model, also H2GB's best (H2G-former oag-cs: accuracy 28.7, Macro-F1 9.4; our published-config
   cells, VERIFIED-RUN `scan_large.py`). A linear probe on the raw paper features gets accuracy 8.2 %, Macro-F1 1.5–2.0 %.
 - H2GB reports accuracy on ogbn-mag, mag-year, oag-*, H-Pokec and F1 of class 1 on IEEE-CIS-G and PDNS (handoff §1). Our
   published-config cells reproduce H2GB's accuracy (handoff §1), so the vendor code and the shared loop are sound for them.
 - Our records hold `test_acc` and `test_micro_f1` for every final seed (no rerun needed). They do **not** hold the F1 of class
   1; for a binary task it is determined by accuracy, Macro-F1 and the test class counts (DERIVED: with N test targets, P
-  positives, TP = a, FP = b: accuracy fixes a − b, Macro-F1 = (F1₁ + F1₀)/2 then fixes a; one root in [0, P]). IEEE-CIS-G test:
+  positives, TP = a, FP = b: accuracy fixes a − b, Macro-F1 = (F1₁ + F1₀)/2 then fixes a, solved numerically on [0, P]; uniqueness not checked). IEEE-CIS-G test:
   N = 14,424, P = 1,355 (9.39 %; VERIFIED-RUN). PDNS draws its split per seed, so its counts come from each seed's split record.
   Card none: ops can compute it from the JSONs; I recommend checking the formula on one seed against a stored prediction
   before using it.
@@ -200,9 +200,8 @@ chooses nodes per batch this could matter too (UNVERIFIED; the large-LP cells we
 2. **HetSheaf, all H2GB NC cells; H2SGNN IEEE-CIS-G.** If card A1 is approved and finishes: print the new numbers with the
    appendix note below. If not: print "—" with the footnote "did not train under our adaptation (input normalisation; App. X)"
    instead of a number; do not rank these cells. Printing the current numbers ranks a broken run as a baseline.
-3. **HiNormer oag-cs, oag-eng (and H-Pokec seed 0).** If card A2 is approved: rerun the stopped finals with the min-epoch rule
-   and print all five seeds. If not: print the mean over the seeds that trained with n (oag-cs n = 2, oag-eng n = 1) is not
-   acceptable under "a cell reports every seed it has"; print the five-seed mean with the footnote "3 of 5 seeds (oag-eng 4 of
+3. **HiNormer oag-cs, oag-eng.** If card A2 is approved: rerun the 7 stopped finals under the new rule and print all five
+   seeds. If not: keep the five-seed mean (dropping seeds would break "a cell reports every seed it has") and print it with the footnote "3 of 5 seeds (oag-eng 4 of
    5) stopped at epoch 41 before learning; App. X".
 4. **MAGNN LP (Table 2), every MAGNN LP cell.** Do not print the current numbers: they are not comparable with the other LP
    rows. If card A3 is approved and finishes: print the rerun. If not: "—" with the footnote "excluded: evaluation depends on
@@ -218,7 +217,7 @@ chooses nodes per batch this could matter too (UNVERIFIED; the large-LP cells we
   have no input normalisation, then predict only the majority class. For these two methods we z-score the target features
   with training-set statistics."
 - *HiNormer.* "HiNormer L2-normalises its logits (as in its code); on 3,514-class oag-cs this bounds every class probability
-  below 0.2 % and slows learning. Early stopping starts after epoch 100 for every tuned H2GB run, H2S-NN included."
+  below 0.2 % and slows learning. On the H2GB datasets a run that has not yet improved on its first evaluation is not stopped before epoch 200 (every method, H2S-NN included)."
 - *MAGNN LP.* "MAGNN's meta-path attention averages over the nodes of a batch. As in HGB's test, we score positive and
   negative pairs in the same mixed batch; scoring them in separate batches lets a pair's score depend on its batch."
 
