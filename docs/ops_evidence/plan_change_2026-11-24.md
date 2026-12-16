@@ -555,3 +555,9 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
 - Full suite: lab sbatch 21878 on the audit tree (script copy with `cd` and `--output` under `h2snn-audit`; header `git=` must show 72d95b6).
 - TSUBAME checkout `h2snn-runs/72d95b6…` (clone of the branch, vendor copied from the 1feb708 checkout, `data` symlinked). Nothing submitted yet. New output and state dirs are required (the fingerprint does not see code changes).
 - MAGNN diagnostic 9835987 (gpu_h, 3 h h_rt): seed 0 at the campaign config gives AUROC 0.55 (val, random, 2-hop), best epoch 12; the 1.000 state did NOT reproduce; seed 1 was cut by h_rt. Same as the model session's three reruns. Replay 9837324 (gpu_1) is still queued.
+
+### 2026-12-16 18:50 — audit A1/A3 cells submitted (author: "allowed", before suite and review)
+- Author: allowed to submit from the `72d95b6` checkout while suite 21878 and the model review are pending; H2SGNN IEEE-CIS-G re-tuned too; H2S-NN not run; per-cell cut-off 2026-12-30.
+- `t4_auto.py`: `AUDIT_SHA`/`AUDIT_LIST`/`AUDIT_TOKENS` (9 cells: HetSheaf × IEEE-CIS-G, oag-cs, oag-eng, ogbn-mag, H-Pokec, PDNS; H2SGNN IEEE-CIS-G; MAGNN LP ACM P–P, IMDB M–A); the old lines of those tokens are skipped in every other list (incl. the AI4 list and the MAGNN hold); `EXTRA_STARTS` 16 for HetSheaf H-Pokec/ogbn-mag and the two MAGNN LP cells. File pushed to TSUBAME; `--dry` showed exactly the 9 lines.
+- List `h2snn-out/72d95b6…/cells_tuning_audit_a1a3_1216.txt`, 40 trials per line, fresh output and state dirs under that sha, finals 0–4 after each sweep. One t4_auto pass: **leg job 9840168** (9 tasks, gpu_1, ~34.6 points). Balance 1605.41 before.
+- Not built: the 2026-12-30 cut-off gate (handled by hand at that date). Dashboard rows for these 9 cells still show the old values until the new sweeps score trials. Results of these cells are PRE-REVIEW code; v3b has not moved.
