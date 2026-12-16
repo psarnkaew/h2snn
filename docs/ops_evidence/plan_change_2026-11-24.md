@@ -549,3 +549,9 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
 - Author approved: qdel of the two MAGNN LP legs, DBLP A–P tuning array 9820014 (9/40 trials) and PubMed leg 9836736 (queued). Both qdel'd by ops (own jobs).
 - `t4_auto.py`: `HOLD_PREFIXES = ("magnn_link_prediction",)` skips every MAGNN LP line (nothing submitted, nothing reported). Identical file pushed to TSUBAME (md5 cf92fb9e…), `--dry` gives "IDLE nothing to submit". Tuning state files are kept (resumable). The 12-16 PubMed attempt-4 fix stays.
 - Dashboard: not refreshed yet; MAGNN LP cells stay as they were until the author decides card A3.
+
+### 2026-12-16 18:35 — audit cards A1/A3 (author approved; code by model session)
+- Branch `audit-a1-a3` head `72d95b6` (A1 `e52f77e`, A3 `72d95b6`, on `b810d5c` = origin/v3b). Author decisions: A1 option B (HetSheaf IEEE-CIS-G, oag-cs, oag-eng, ogbn-mag, H-Pokec, PDNS re-tuned on the fixed input) and A3 option A (MAGNN LP ACM P–P and IMDB M–A re-tuned with mixed-batch evaluation); H2SGNN on IEEE-CIS-G re-tuned too; H2S-NN not run for now; HiNormer and A2 dropped; per-cell cut-off 2026-12-30 (unfinished cell: finals from the best finished trials, footnote with trial count). MAGNN LP DBLP A–P / PubMed stay held.
+- Full suite: lab sbatch 21878 on the audit tree (script copy with `cd` and `--output` under `h2snn-audit`; header `git=` must show 72d95b6).
+- TSUBAME checkout `h2snn-runs/72d95b6…` (clone of the branch, vendor copied from the 1feb708 checkout, `data` symlinked). Nothing submitted yet. New output and state dirs are required (the fingerprint does not see code changes).
+- MAGNN diagnostic 9835987 (gpu_h, 3 h h_rt): seed 0 at the campaign config gives AUROC 0.55 (val, random, 2-hop), best epoch 12; the 1.000 state did NOT reproduce; seed 1 was cut by h_rt. Same as the model session's three reruns. Replay 9837324 (gpu_1) is still queued.
