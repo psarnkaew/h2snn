@@ -177,6 +177,30 @@ def sample_train_negatives(
     return negatives.to(device), relations.to(device)
 
 
+def mixed_scores(score_links: Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor],
+                 pos: torch.Tensor, pos_rel: torch.Tensor, neg: torch.Tensor, neg_rel: torch.Tensor, *,
+                 chunk: int, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Audit card A3 (author 2026-12-16): (positive scores, negative scores) of one evaluation set, scored in mixed,
+    label-blind chunks as HGB's MAGNN test (`run_LastFM.py:182-199`). MAGNN's inter-meta-path weights are a softmax of
+    the mean over the nodes of one call (`base_MAGNN.py:236-248`), so scoring all positives in one call and all
+    negatives in another lets a pair's score depend on its label. The two sets are concatenated, permuted with a
+    private generator seeded `seed` (the global numpy / torch states are not touched), scored in chunks of `chunk`
+    with exclude None, and returned in their original order."""
+    edges = torch.cat([pos, neg], dim=1)
+    relation = torch.cat([pos_rel, neg_rel])
+    total = int(edges.size(1))
+    perm = torch.randperm(total, generator=torch.Generator().manual_seed(seed)).to(edges.device)
+    parts = [score_links(edges[:, perm[i:i + chunk]], relation[perm[i:i + chunk]], None)
+             for i in range(0, total, chunk)]
+    if not parts:
+        empty = torch.empty(0, device=edges.device)
+        return empty, empty
+    shuffled = torch.cat(parts)
+    scores = torch.empty_like(shuffled)
+    scores[perm.to(shuffled.device)] = shuffled
+    return scores[:pos.size(1)], scores[pos.size(1):]
+
+
 def link_step_batches(num_positives: int, num_negatives: int, positives_per_step: int, device: Any
                       ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """(positive ids, negative ids) of each optimizer step of one epoch (card 8 C2b): the training positives in a
@@ -246,14 +270,15 @@ def train_link_prediction(
     stale = 0
 
     def evaluate(
-        scorer: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        score_set: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+                            tuple[torch.Tensor, torch.Tensor]],
         pos: torch.Tensor,
         neg: torch.Tensor,
         pos_rel: torch.Tensor,
         neg_rel: torch.Tensor,
     ) -> tuple[dict[str, float], float]:
         """(metrics, BCE loss) of one validation set; the loss is logged only (card 8 C7)."""
-        pos_scores, neg_scores = scorer(pos, pos_rel), scorer(neg, neg_rel)
+        pos_scores, neg_scores = score_set(pos, pos_rel, neg, neg_rel)
         loss = float(criterion(torch.cat([pos_scores, neg_scores]),
                                torch.cat([torch.ones_like(pos_scores), torch.zeros_like(neg_scores)])))
         return compute_link_prediction_metrics(
@@ -265,10 +290,9 @@ def train_link_prediction(
             neg_rel,
         ), loss
 
-    def chunked(edges: torch.Tensor, relation: torch.Tensor) -> torch.Tensor:
-        parts = [score_links(edges[:, i:i + eval_chunk], relation[i:i + eval_chunk], None)
-                 for i in range(0, edges.size(1), eval_chunk)]
-        return torch.cat(parts) if parts else torch.empty(0, device=device)
+    def mixed(pos: torch.Tensor, pos_rel: torch.Tensor, neg: torch.Tensor, neg_rel: torch.Tensor
+              ) -> tuple[torch.Tensor, torch.Tensor]:
+        return mixed_scores(score_links, pos, pos_rel, neg, neg_rel, chunk=eval_chunk)  # audit card A3
 
     steps_per_epoch = 0
     for epoch in range(epochs):
@@ -309,17 +333,19 @@ def train_link_prediction(
             if score_links is None:
                 embeddings = embed()
                 scorer = lambda edges, relation: head(embeddings, edges, relation)  # noqa: E731
+                score_set = lambda p, pr, n, nr: (scorer(p, pr), scorer(n, nr))  # noqa: E731
             else:
-                scorer = chunked
+                scorer, score_set = None, mixed
             val_metrics, val_loss = evaluate(
-                scorer,
+                score_set,
                 data.val_pos_edge_index,
                 data.val_neg_edge_index,
                 data.val_pos_edge_relation,
                 data.val_neg_edge_relation,
             )
             # HGB's two test sets (spec v1.16 K1): 2-hop and random; an empty set -> None.
-            test_metrics = lp_test_set_metrics(scorer, data)
+            test_metrics = (lp_test_set_metrics(scorer, data) if score_links is None
+                            else lp_test_set_metrics(None, data, score_set=mixed))
 
         # HGB reports the per-relation (macro) average on multi-relation targets, so
         # select on that where it exists; it equals the pooled AUROC on single-relation

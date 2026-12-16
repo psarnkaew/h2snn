@@ -211,10 +211,12 @@ def lp_test_sets(data: Any) -> dict[str, tuple[Any, Any, str | None]]:
     }
 
 
-def lp_test_set_metrics(score_pairs: Any, data: Any) -> dict[str, Any]:
+def lp_test_set_metrics(score_pairs: Any, data: Any, *, score_set: Any = None) -> dict[str, Any]:
     """ROC-AUC, AUPR and MRR per HGB test set, keys `<set>_<metric>` plus `<set>_negatives`.
     A set without negatives has metrics None and `<set>_reason` (never MRR = 1 or NaN).
-    `score_pairs(edge_index, relation)` returns the model's scores of those pairs."""
+    `score_pairs(edge_index, relation)` returns the model's scores of those pairs. `score_set(pos, pos_rel, neg,
+    neg_rel)`, when given, scores each test set's positives and negatives together and returns both (audit card A3:
+    MAGNN's mixed evaluation); `score_pairs` is then unused and the positives are re-scored with each set."""
     out: dict[str, Any] = {}
     pos, pos_rel = data.test_pos_edge_index, data.test_pos_edge_relation
     pos_scores = None
@@ -226,6 +228,12 @@ def lp_test_set_metrics(score_pairs: Any, data: Any) -> dict[str, Any]:
             for metric in ("auroc", "aupr", "mrr"):
                 out[f"{name}_{metric}"] = None
             out[f"{name}_reason"] = reason or "no negatives"
+            continue
+        if score_set is not None:
+            set_pos_scores, neg_scores = score_set(pos, pos_rel, neg, neg_rel)
+            metrics = compute_link_prediction_metrics(set_pos_scores, neg_scores, pos, neg, pos_rel, neg_rel)
+            for metric, value in metrics.items():
+                out[f"{name}_{metric}"] = value
             continue
         if pos_scores is None:
             pos_scores = score_pairs(pos, pos_rel)
