@@ -77,7 +77,9 @@ epochs 0 / 3 / 7 / 11):**
 | HetSheaf as in the campaign | 0.477 / 0.476 / 0.476 / 0.476 |
 | HetSheaf, z-scored and no `NormalizeFeatures` in its chain | 0.380 / 0.652 / 0.643 / **0.665** |
 
-(Files `h2sgnn_ieee_{none,zscore}.jsonl`, `hetsheaf_ieee_{none,zscore+nonorm}.jsonl`.) Short runs of one configuration that
+Whole test split after the 12 epochs (best-epoch weights): H2SGNN 47.5 → **56.0** Macro-F1, HetSheaf 47.5 → **69.3**
+(the tuned baselines' 5-seed means are 60.0–61.4). (Files `h2sgnn_ieee_{none,zscore}.jsonl`,
+`hetsheaf_ieee_{none,zscore+nonorm}.jsonl`.) Short runs of one configuration that
 was selected on the broken input: they settle the cause, not the final number.
 
 **Class.** Not a bug in our loop, and not the class weights: H2GB's own transform leaves features that a model without an
@@ -108,8 +110,10 @@ accuracy 4.6–5.2 % (Macro-F1 0.3–0.4 %), its trials at 0.5–5.5 %.
 **Settling run (VERIFIED-RUN, selected oag-cs configuration, seed 0, no early stopping):** as in the campaign, the validation
 subset reaches accuracy 3.5 % at epoch 41 (Macro-F1 0.15 %), loss 5.9. Without `NormalizeFeatures` (same configuration and seed): accuracy 4.4 % at epoch 5, 8.3 % at
 epoch 29, 9.4 % at epoch 33 and rising (Macro-F1 1.41 %, loss 4.74), against 2.1 %, 2.9 % and 3.5 % at epochs 5, 29, 41 as in
-the campaign (best campaign final: 5.2 % after 271 epochs). Validation subset (4,096 targets); a short run, so it settles the
-cause, not the final number.
+the campaign (best campaign final: 5.2 % after 271 epochs). Validation subset (4,096 targets). Whole test split at the end of
+the 60 epochs: as in the campaign accuracy 3.6 % / Macro-F1 0.14 %; without `NormalizeFeatures` **12.2 % / 1.37 %** (still
+rising; the campaign's five finals: 4.6–5.2 % / 0.3–0.4 %). A short run of a configuration selected on the broken input: it
+settles the cause, not the final number.
 (`hetsheaf_oagcs_{none,nonorm}.jsonl`.)
 
 **Scope.** Every HetSheaf H2GB NC cell went through the chain: ogbn-mag (accuracy 25.2), oag-cs (4.9), oag-eng (7.3), H-Pokec
@@ -127,7 +131,7 @@ oag-eng seeds 1–4 stop at 41. In the 40 oag-cs trials, 19 stop at 41–45 the 
 logit lies in [−1, 1]. With 3,514 classes the softmax can put at most e/(e + 3,513/e) ≈ 0.2 % on any class (DERIVED), so the
 loss cannot fall far below log 3,514 and the gradient is small. VERIFIED-RUN (seed 0, selected configuration, no early
 stopping): loss 8.112 at epoch 1, 8.056 at epoch 15 (log 3514 = 8.164); the logits differ across targets by 0.005 (std over
-rows) and across classes by 0.49; validation-subset accuracy 1.9 % (epochs 1, 3) → 3.9 % (epoch 15) → 6.9 % (epoch 41; loss 8.004). The
+rows) and across classes by 0.49; validation-subset accuracy 1.9 % (epochs 1, 3) → 3.9 % (epoch 15) → 6.9 % (epoch 41) → 8.5 % (epoch 65; loss 7.980); the run continues to its 2.5 h cap. The
 two finals that escaped reached 17 % only at epochs 421–475 of 500, so this model is still learning at the epoch cap. On HGB
 (3–5 classes, where HINormer was designed) the bound does not matter.
 
@@ -220,4 +224,7 @@ chooses nodes per batch this could matter too (UNVERIFIED; the large-LP cells we
 
 ## 7. Cost of the diagnostics
 Seven `gpu_h` jobs (≤ 3 h each, most ended earlier) and four `gpu_1` jobs that, once moved, exit within seconds (a skip marker in
-the output folder). Points balance 1,603.6 at 14:37 (reserve 300). RESULT_POINTS.
+the output folder). Points balance 1,614.5 at 13:20, 1,601.4 at 15:40 (reserve
+300; the balance also moves with other jobs' deposits). Still queued at hand-off: `gpu_1` replay 9837324 (MAGNN, §5) and the
+four `gpu_1` no-op jobs 9835960–9835963 (they exit at start because of the skip markers; not deleted, by the no-`qdel` rule).
+Running: HiNormer oag-cs seed 0 (9836329, ends at its cap), ops' MAGNN diagnostic 9835987, my first MAGNN rerun 9836049.
