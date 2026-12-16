@@ -500,13 +500,14 @@ def fit_h2gb_node_classification(bundle: Any, params: BaselineParams, *, seed: i
 
     from src.baselines.adapters._hgb_generic import h2sgnn_metapath_names
     from src.baselines.minibatch import (CLASS_C_REFERENCE_METHOD, eval_loader, h2gb_graph, h2gb_sample_sizes,
-                                         hgt_loader, minibatch_plan, train_minibatch_node_classification,
-                                         val_subset_loader)
+                                         hgt_loader, minibatch_plan, standardise_target_features,
+                                         train_minibatch_node_classification, val_subset_loader)
     from src.data.h2gb_nc import ALL_H2GB_NC_SPECS
 
     seed_everything(seed, device)
     data = h2gb_graph(bundle)
     target = ALL_H2GB_NC_SPECS[bundle.dataset].target_node_type
+    standardised = standardise_target_features(data, target, bundle.dataset, "h2sgnn")  # audit card A1
     fanout = h2gb_sample_sizes(CLASS_C_REFERENCE_METHOD, bundle.dataset, tuple(data.node_types))
     plan = minibatch_plan(bundle.dataset, int(params.get("batch_size", 256)))
     labels = data[target].y.long()
@@ -534,6 +535,7 @@ def fit_h2gb_node_classification(bundle: Any, params: BaselineParams, *, seed: i
     record["params_source"] = params.source
     record["batch_size"] = float(plan.batch_size)
     record["num_metapaths"] = float(len(names))
+    record["input_standardised"] = standardised
     return record
 
 

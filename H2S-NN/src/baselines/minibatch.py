@@ -120,6 +120,31 @@ def tuned_nc_criterion(dataset: str, criterion: Callable[[torch.Tensor, torch.Te
     return weighted
 
 
+#: Audit card A1 (2026-12-16, author: option B): H2GB's IEEE-CIS-G transform (z-scored numerics, then
+#: `NormalizeFeatures`, `master_loader.py:764`) leaves near-constant target rows (every value in [1.6e-4, 4.4e-4], column
+#: std ~8e-8). Methods with no input normalisation of their own predicted all-negative in every trial; for these
+#: (dataset, method) pairs the target type's features are z-scored with training-mask statistics before the model sees
+#: them (`docs/H2S-NN_audit_report_2026-12-16.md` §2: H2SGNN val-subset Macro-F1 0.476 -> 0.555, HetSheaf -> 0.665 in
+#: 12 epochs). No other dataset or method changes.
+STANDARDISED_INPUT: dict[str, frozenset[str]] = {"ieee-cis-g": frozenset({"h2sgnn", "hetsheaf"})}
+
+
+def standardise_target_features(data: Any, target: str, dataset: str, method: str) -> bool:
+    """Z-score `data[target].x` per column with the training-mask mean and std (std <= 1e-12 -> 1), in place, when
+    (dataset, method) is in `STANDARDISED_INPUT` (audit card A1); no other node type is touched. Returns whether it
+    was applied (recorded as `input_standardised`)."""
+    if method not in STANDARDISED_INPUT.get(dataset, frozenset()):
+        return False
+    store = data[target]
+    x = store.x.float()
+    train = x[store.train_mask]
+    mean = train.mean(dim=0, keepdim=True)
+    std = train.std(dim=0, keepdim=True)
+    std = torch.where(std > 1e-12, std, torch.ones_like(std))
+    store.x = (x - mean) / std
+    return True
+
+
 class ClassWeightedFunctional:
     """`torch.nn.functional` with `cross_entropy` class-weighted (AI4), for a vendor training loop that calls
     `F.cross_entropy` itself (Hetero2Net's `train_mini_batch`): bound as that module's `F` for the call only."""

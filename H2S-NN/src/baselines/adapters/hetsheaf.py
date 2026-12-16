@@ -663,9 +663,25 @@ def fit_node_graph(node_graph: NodeGraph, bundle: NodeBundle, params: BaselinePa
 # A3: H2GB NC (class C) and large LP (D2)
 # --------------------------------------------------------------------------------------------------
 
+def h2gb_chain() -> Any:
+    """Audit card A1 (author 2026-12-16): their HGB NC chain without `NormalizeFeatures`, for the H2GB graphs only.
+    `NormalizeFeatures` (shift by the type's global minimum, divide by the row sum) removes almost all variation from
+    H2GB's signed dense embeddings (oag-cs paper features: std / mean |x| 0.64 -> 0.0026; a linear probe on the output
+    predicts one class; `docs/H2S-NN_audit_report_2026-12-16.md` §3). The HGB chain (`hgb_nc_transform`) stays for
+    ACM, DBLP, IMDB, Freebase and the HGB LP tasks."""
+    from torch_geometric import transforms as T
+
+    return T.Compose([
+        T.Constant(node_types=None),
+        T.ToUndirected(),
+        _vendor().RemoveSelfLoops(),
+        T.RemoveDuplicatedEdges(),
+    ])
+
+
 def their_chain_on_graph(data: Any) -> Any:
-    """Their HGB NC chain (`hgb_nc_transform`) and `coalesce` on a whole heterogeneous graph (in place)."""
-    return hgb_nc_transform()(data).coalesce()
+    """The H2GB chain (`h2gb_chain`, audit card A1) and `coalesce` on a whole H2GB heterogeneous graph (in place)."""
+    return h2gb_chain()(data).coalesce()
 
 
 @dataclass(slots=True)
@@ -764,14 +780,16 @@ def fit_h2gb_node_classification(bundle: Any, params: BaselineParams, *, seed: i
                                  device: torch.device) -> dict[str, float]:
     """Class C on H2GB's `hgt` batches (module docstring, A3)."""
     from src.baselines.minibatch import (CLASS_C_REFERENCE_METHOD, eval_loader, h2gb_graph, h2gb_sample_sizes,
-                                         hgt_loader, minibatch_plan, train_minibatch_node_classification,
-                                         val_subset_loader)
+                                         hgt_loader, minibatch_plan, standardise_target_features,
+                                         train_minibatch_node_classification, val_subset_loader)
     from src.data.h2gb_nc import ALL_H2GB_NC_SPECS
 
     seed_everything(seed, device)
-    data = their_chain_on_graph(h2gb_graph(bundle))
-    schema = TypedSchema.of(data)
     target = ALL_H2GB_NC_SPECS[bundle.dataset].target_node_type
+    data = h2gb_graph(bundle)
+    standardised = standardise_target_features(data, target, bundle.dataset, "hetsheaf")  # audit card A1
+    data = their_chain_on_graph(data)
+    schema = TypedSchema.of(data)
     fanout = h2gb_sample_sizes(CLASS_C_REFERENCE_METHOD, bundle.dataset, schema.node_types)
     plan = minibatch_plan(bundle.dataset, int(params.get("batch_size", 256)))
     labels = data[target].y.long()
@@ -799,6 +817,8 @@ def fit_h2gb_node_classification(bundle: Any, params: BaselineParams, *, seed: i
     record["sheaf"] = str(params.get("sheaf", "diag/type_concat"))
     record["batch_size"] = float(plan.batch_size)
     record["sampler_depth"] = float(max(len(v) for v in fanout.values()))
+    record["input_standardised"] = standardised
+    record["chain"] = "h2gb"
     return record
 
 
@@ -859,6 +879,7 @@ def fit_large_lp(bundle: Any, params: BaselineParams, *, seed: int, device: torc
                               build=lambda d: build_large_lp(d, params, device))
     record["params_source"] = params.source
     record["sheaf"] = str(params.get("sheaf", "diag/type_concat"))
+    record["chain"] = "h2gb"
     return record
 
 
