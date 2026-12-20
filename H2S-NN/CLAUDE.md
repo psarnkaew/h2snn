@@ -1,5 +1,9 @@
 # CLAUDE.md
 
+> **Canonical Frozen Version: `v7.2` (commit `18aef4d`, `ExplicitPathSheafEncoder` + WISP).**
+> **All versions AFTER `v7.2` — including `v7.3`–`v7.6`, `v8.0`, `v8.1`, `v8.2` (`exp/v8-core`, `explicit_v8.py`, D-Wedge / `wedge`), and `exp/gc-speed` (branched from `v8.2`) — are FAILED / ARCHIVED experiments and are NOT used.**
+> Never branch from, run, or cite `v7.3+` or `v8.x` as the main H2S-NN model. In `v7.2` (`18aef4d`), **WISP is the core path-face mechanism** (not an optional mode), and the encoder is `src/models/explicit_sheaf.py` (`propagation: "explicit_anchored"`). Always verify your base commit against `18aef4d` before starting model work.
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 > **H2S-NN is mid-revision.** Before any task, read "Revision Status — Read This First" below.
