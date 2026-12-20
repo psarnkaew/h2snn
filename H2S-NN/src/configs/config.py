@@ -146,7 +146,7 @@ FEATURE_NORMALIZATIONS: tuple[str, ...] = ("none", "row")
 PROPAGATIONS: tuple[str, ...] = ("anchored", "explicit_anchored")
 EXPLICIT_MAP_TYPES: tuple[str, ...] = ("diag", "general2", "ortho2")
 # Spec v1.15 §6 GC (J6): pooling before the one Linear layer of the graph readout; tuned (M10).
-GRAPH_POOLINGS: tuple[str, ...] = ("mean", "max", "add", "attention")
+GRAPH_POOLINGS: tuple[str, ...] = ("mean", "max", "add", "attention", "sheaf_gauge")
 # v3-B arms (spec §6): every arm is a configuration of the one model under `propagation: anchored`
 # (same WISP draw, maps, anchor, head). Comparison rows; "full" is the model; never tuned.
 V3B_ARMS: tuple[str, ...] = ("full", "covering_only", "hub_A", "closure_only", "no_path_cells",
@@ -932,6 +932,7 @@ class DataConfig:
     test_ratio: float = 0.1
     # Graphs per batch (spec v1.15 §6: batch size 1 as HetSheaf; not tuned).
     graph_batch_size: int = 1
+    graph_eval_batch_size: int = 0
 
     def __post_init__(self) -> None:
         """Value checks that need no task (review MINOR-7): direct construction cannot bypass
@@ -1029,6 +1030,7 @@ class DataConfig:
             val_ratio=float(raw.get("val_ratio", 0.1)),
             test_ratio=float(raw.get("test_ratio", 0.1)),
             graph_batch_size=int(raw.get("graph_batch_size", 1)),
+            graph_eval_batch_size=int(raw.get("graph_eval_batch_size", 0)),
         )
         # The raw keys travel as an argument rather than a field: a dataset preset
         # may only fill in what the caller left unset, and persisting that on the
@@ -1222,6 +1224,8 @@ class DataConfig:
         if task_type == "graph_classification":
             if self.graph_batch_size < 1:
                 raise ValueError("data.graph_batch_size must be >= 1.")
+            if self.graph_eval_batch_size < 0:
+                raise ValueError("data.graph_eval_batch_size must be >= 0.")
             supported_split_protocols = {
                 "hetsheaf_random",
                 "stratified_holdout",

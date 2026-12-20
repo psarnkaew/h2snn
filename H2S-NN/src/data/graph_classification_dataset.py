@@ -441,9 +441,10 @@ def build_graph_classification_dataset(config: TrainConfig) -> GraphClassificati
     val_list = [data_list[i] for i in val_indices]
     test_list = [data_list[i] for i in test_indices]
     batch_size = config.data.graph_batch_size  # 1 (spec v1.15 §6, HetSheaf)
+    eval_batch_size = config.data.graph_eval_batch_size or batch_size
     train_loader = DataLoader(train_list, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_list, batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader(test_list, batch_size=batch_size, shuffle=False)
+    val_loader = DataLoader(val_list, batch_size=eval_batch_size, shuffle=False)
+    test_loader = DataLoader(test_list, batch_size=eval_batch_size, shuffle=False)
 
     in_channels = data_list[0].x.size(1) if data_list[0].x is not None else 0
     dims = ModelDims(

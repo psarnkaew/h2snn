@@ -411,25 +411,97 @@ def merge_length_group(walks: Walks, node_type: torch.Tensor, edge_index: torch.
     return _merge_cells(walks, node_type, edge_index, name, merge, None)[0]
 
 
+_MAX_PACKED_RADIX = 1 << 62
+
+
+def _pack_lex_words(rows: torch.Tensor) -> list[torch.Tensor]:
+    """Pack an integer 2-D tensor `[N, C]` into the fewest non-negative `int64` words preserving
+    exact lexicographic row order (most-significant word first). Constant columns are skipped."""
+    if rows.numel() == 0 or rows.size(1) == 0:
+        return []
+    lo = rows.amin(dim=0)
+    hi = rows.amax(dim=0)
+    radices = (hi - lo + 1).tolist()
+    lo_list = lo.tolist()
+    words: list[torch.Tensor] = []
+    acc: torch.Tensor | None = None
+    acc_radix = 1
+    for col_idx, (radix, offset) in enumerate(zip(radices, lo_list)):
+        if radix <= 1:
+            continue
+        col = rows[:, col_idx].to(torch.int64) - int(offset)
+        if acc is None:
+            acc = col
+            acc_radix = int(radix)
+        elif acc_radix * int(radix) <= _MAX_PACKED_RADIX:
+            acc = acc * int(radix) + col
+            acc_radix *= int(radix)
+        else:
+            words.append(acc)
+            acc = col
+            acc_radix = int(radix)
+    if acc is not None:
+        words.append(acc)
+    return words
+
+
+def _unique_rows_lex(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact equivalent of `torch.unique(rows, sorted=True, return_inverse=True, dim=0)` for
+    integer 2-D tensors, using order-preserving `int64` word packing and 1-D unique / LSD radix
+    sort. Returns `(first_indices, inverse)` where `rows[first_indices]` are the sorted unique
+    rows and `first_indices[u]` is the smallest original row index of unique row `u`."""
+    n = rows.size(0)
+    device = rows.device
+    if n == 0:
+        empty = torch.zeros(0, dtype=torch.long, device=device)
+        return empty, empty
+    if n == 1:
+        zero = torch.zeros(1, dtype=torch.long, device=device)
+        return zero, zero
+    words = _pack_lex_words(rows)
+    if not words:
+        return (torch.zeros(1, dtype=torch.long, device=device),
+                torch.zeros(n, dtype=torch.long, device=device))
+    if len(words) == 1:
+        uniq, inverse = torch.unique(words[0], sorted=True, return_inverse=True)
+        first = torch.full((uniq.size(0),), n, dtype=torch.long, device=device)
+        first.scatter_reduce_(0, inverse, torch.arange(n, device=device), reduce="amin")
+        return first, inverse
+    order = torch.arange(n, device=device)
+    for word in reversed(words):
+        order = order[torch.argsort(word[order], stable=True)]
+    diff = torch.zeros(n, dtype=torch.bool, device=device)
+    diff[0] = True
+    for word in words:
+        sw = word[order]
+        diff[1:] |= (sw[1:] != sw[:-1])
+    group_sorted = torch.cumsum(diff, dim=0) - 1
+    inverse = torch.empty(n, dtype=torch.long, device=device)
+    inverse[order] = group_sorted
+    return order[diff], inverse
+
+
 def _merge_cells(walks: Walks, node_type: torch.Tensor, edge_index: torch.Tensor, name: str,
                  merge: str, anchor: torch.Tensor | None
                  ) -> tuple[FaceGroup, torch.Tensor | None]:
     """`merge_length_group`; with `anchor` [W] (Part MB, MB2) the anchor joins the merge key, so
     `m_f` sums one anchor's walks only, and the anchor of every cell is returned."""
     oriented, signature = canonical_cells(walks, node_type)
-    key = torch.cat([signature, oriented.facts], dim=1)
+    sig_first, sig_of_walk = _unique_rows_lex(signature)
+    key_parts = [sig_of_walk.view(-1, 1), oriented.facts]
     if anchor is not None:
-        key = torch.cat([anchor.view(-1, 1).to(key.dtype), key], dim=1)
-    cells, cell_of = torch.unique(key, dim=0, return_inverse=True)
+        key_parts.insert(0, anchor.view(-1, 1).to(sig_of_walk.dtype))
+    key = torch.cat(key_parts, dim=1)
+    first, cell_of = _unique_rows_lex(key)
+    num_cells = first.size(0)
     device = key.device
-    weight = torch.zeros(cells.size(0), dtype=torch.float64, device=device)
+    weight = torch.zeros(num_cells, dtype=torch.float64, device=device)
     if merge == "sum":
         weight.index_add_(0, cell_of, oriented.weight)
     else:
         weight.scatter_reduce_(0, cell_of, oriented.weight, reduce="amax", include_self=False)
-    first = torch.full((cells.size(0),), cell_of.numel(), dtype=torch.long, device=device)
-    first.scatter_reduce_(0, cell_of, torch.arange(cell_of.numel(), device=device), reduce="amin")
-    table, signature_index = torch.unique(signature[first], dim=0, return_inverse=True)
+    table = signature[sig_first]
+    signature_index = sig_of_walk[first]
     face_nodes, face_facts = oriented.nodes[first], oriented.facts[first]
     face_signs = oriented.signs[first].to(torch.float32)
     validate_face_orientation(face_nodes, face_facts, edge_index, name,

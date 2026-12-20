@@ -32,7 +32,7 @@ from torch import nn
 from src.configs.config import TrainConfig, is_literature_row, literature_lengths
 from src.data.link_pred_structures import PreparedLinkPredData
 from src.data.structures import FaceGroup, PreparedH2SData, ScopeIndex, face_lengths_of
-from src.models.graph_readout import GraphReadout
+from src.models.graph_readout import GaugeInvariantSheafReadout, GraphReadout
 from src.models.link_readout import LinkPredictionReadout
 from src.models.map_operators import (
     EdgeMapPair,
@@ -53,7 +53,7 @@ from src.models.sheaf_energy import (
     SheafEnergyOperator,
     build_cell_group,
 )
-from src.models.explicit_sheaf import ExplicitPathSheafEncoder
+from src.models.explicit_sheaf import ExplicitPathSheafEncoder, SheafReadoutState
 from src.models.node_encoder import TypeSpecificNodeEncoder, infer_feature_space_groups
 from src.models.orthogonal import Orthogonal
 from src.models.sheaf_maps import TD1Factors, TD1NodeToEdgeSheaf, validate_map_rank
@@ -221,6 +221,7 @@ class EncodedState(NamedTuple):
     # the instance feature appended under the arm instance_features
     representation: torch.Tensor
     operator: "AnchoredState | None"  # None under ablation.h0_only_readout
+    readout_state: "SheafReadoutState | None" = None
 
 
 class H2SNNOutput(NamedTuple):
@@ -643,7 +644,7 @@ class H2SNN(nn.Module):
             representation_dim += d
         self.readout: nn.Sequential | None = None
         self.link_readout: LinkPredictionReadout | None = None
-        self.graph_readout: GraphReadout | None = None
+        self.graph_readout: GraphReadout | GaugeInvariantSheafReadout | None = None
         if self.task_type == _LINK_PREDICTION:
             self.link_readout = LinkPredictionReadout(
                 d=d,
@@ -655,11 +656,27 @@ class H2SNN(nn.Module):
                 logit_scale_init=model_config.lp_logit_scale_init,
             )
         elif self.task_type == _GRAPH_CLASSIFICATION:
-            self.graph_readout = GraphReadout(
-                input_dim=representation_dim,
-                num_classes=dims.num_classes,
-                pooling=model_config.graph_pooling,
-            )
+            if model_config.graph_pooling == "sheaf_gauge":
+                if not self.explicit:
+                    raise ValueError(
+                        "model.graph_pooling='sheaf_gauge' requires model.propagation='explicit_anchored' (v7.2)."
+                    )
+                assert self.explicit_encoder is not None
+                gc_hidden = max(model_config.classifier_hidden_dim, d)
+                self.graph_readout = GaugeInvariantSheafReadout(
+                    d=d,
+                    ds=self.explicit_encoder.ds,
+                    num_classes=dims.num_classes,
+                    num_node_types=dims.num_node_types,
+                    hidden_dim=gc_hidden,
+                    dropout=model_config.classifier_dropout,
+                )
+            else:
+                self.graph_readout = GraphReadout(
+                    input_dim=representation_dim,
+                    num_classes=dims.num_classes,
+                    pooling=model_config.graph_pooling,
+                )
         else:
             if model_config.classifier_type == "linear":
                 self.readout = nn.Sequential(
@@ -969,7 +986,14 @@ class H2SNN(nn.Module):
             z = self._encode_explicit(h0, edge_index, edge_type, face_groups, num_nodes,
                                       node_type=node_type)
             self._record_type_spread(z, fl_mask)
-            return EncodedState(h0=h0, x_star=z, representation=z, operator=None)
+            assert self.explicit_encoder is not None
+            return EncodedState(
+                h0=h0,
+                x_star=z,
+                representation=z,
+                operator=None,
+                readout_state=self.explicit_encoder.last_readout_state,
+            )
         anchor_weights: torch.Tensor | None = None
         if self.featureless_anchor_weight != 1.0 and fl_mask is not None and bool(fl_mask.any()):
             anchor_weights = torch.where(
@@ -1039,8 +1063,10 @@ class H2SNN(nn.Module):
                                    device=h0.device)
         if self.self_inverse_relations:
             self_inverse[list(self.self_inverse_relations)] = True
+        capture_readout = isinstance(self.graph_readout, GaugeInvariantSheafReadout)
         z = self.explicit_encoder(h0, edge_index, rel, self_inverse[edge_type], groups, weights,
-                                  num_nodes, edge_type=edge_type, node_type=node_type)
+                                  num_nodes, edge_type=edge_type, node_type=node_type,
+                                  capture_readout_state=capture_readout)
         stats.update(self.explicit_encoder.last_diag_stats)
         if (self.explicit_encoder.last_branch_gate is not None
                 and node_type is not None and self.target_node_type_id is not None):

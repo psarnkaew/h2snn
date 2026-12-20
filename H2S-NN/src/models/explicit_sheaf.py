@@ -17,6 +17,7 @@ per node (`diag`: ds = 1, K = d; `general2`: ds = 2, K = d / 2). States are `[N,
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 from torch import nn
@@ -72,6 +73,18 @@ def _rot2_t(c: torch.Tensor, s: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     """Exact 2x2 SO(2) transpose multiply R(theta)^T x."""
     x0, x1 = x[..., 0], x[..., 1]
     return torch.stack([c * x0 + s * x1, -s * x0 + c * x1], dim=-1)
+
+
+class SheafReadoutState(NamedTuple):
+    """Exact sheaf co-frame stalks and gauge-invariant 1-cell / WISP 2-cell energies exposed by
+    `ExplicitPathSheafEncoder` (v7.2) for graph-level readout."""
+
+    h0: torch.Tensor      # [N, d] initial stalk
+    z_edge: torch.Tensor  # [N, d] edge-sheaf diffused stalk
+    z_path: torch.Tensor  # [N, d] WISP path-face residual / branch state
+    e_edge: torch.Tensor  # [N, K] per-node, per-block 1-cell coboundary energy (>= 0)
+    e_path: torch.Tensor  # [N, K] per-node, per-block WISP 2-cell disagreement energy (>= 0)
+    ds: int               # 2 for ortho2/general2, 1 for diag
 
 
 def soft_rms(x: torch.Tensor) -> torch.Tensor:
@@ -320,6 +333,7 @@ class ExplicitPathSheafEncoder(nn.Module):
         self.last_branch_gate: torch.Tensor | None = None
         self.last_ego_gate: torch.Tensor | None = None
         self.last_structural_gate: float | None = None
+        self.last_readout_state: SheafReadoutState | None = None
         self._transport_norms: dict[int, float] = {}
         self._layer_diag: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * layers
         self._path_diag: list[tuple[float, float]] = [(0.0, 0.0)] * self.num_path_layers
@@ -970,10 +984,97 @@ class ExplicitPathSheafEncoder(nn.Module):
             onehop_mass = float(attn[:, len(branch_tokens):].sum(dim=-1).mean())
         return z, ctx_rms, onehop_mass
 
+    def _edge_and_path_energies(
+        self,
+        h_ref: torch.Tensor,
+        edge_index: torch.Tensor,
+        rel: torch.Tensor,
+        self_inverse: torch.Tensor,
+        groups,
+        weights,
+        num_nodes: int,
+        edge_type: torch.Tensor | None,
+        node_type: torch.Tensor | None,
+        static_f_src: torch.Tensor | None,
+        static_f_tgt: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact per-node, per-block 1-cell coboundary energy and WISP 2-cell face disagreement
+        energy `[N, K]`, using v7.2's exact restriction maps and WISP path transport."""
+        k, ds = self.k, self.ds
+        x = h_ref.view(num_nodes, k, ds)
+        is_ortho2 = self.map_type == "ortho2"
+        if static_f_src is not None and static_f_tgt is not None:
+            f_src, f_tgt = static_f_src, static_f_tgt
+        else:
+            x_norm = self.layers[-1].norm(h_ref)
+            if is_ortho2:
+                f_src, f_tgt = self._angles(x_norm, edge_index, rel, self_inverse)
+            else:
+                f_src, f_tgt = self.maps(x_norm, edge_index, rel, self_inverse, edge_type=edge_type)
+
+        # 1-cell coboundary energy: mean ||F_src x_u - F_tgt x_v||_2^2 per incident edge.
+        e_edge = h_ref.new_zeros((num_nodes, k))
+        if edge_index.size(1) > 0:
+            u, v = edge_index[0], edge_index[1]
+            if is_ortho2:
+                diff = (
+                    _rot2(torch.cos(f_src), torch.sin(f_src), x[u])
+                    - _rot2(torch.cos(f_tgt), torch.sin(f_tgt), x[v])
+                )
+            else:
+                diff = _mv(f_src, x[u]) - _mv(f_tgt, x[v])
+            e_sq = diff.square().sum(dim=-1)  # [E, K]
+            deg_e = h_ref.new_zeros((num_nodes,))
+            ones = h_ref.new_ones((edge_index.size(1),))
+            e_edge.index_add_(0, u, e_sq)
+            e_edge.index_add_(0, v, e_sq)
+            deg_e.index_add_(0, u, ones)
+            deg_e.index_add_(0, v, ones)
+            e_edge = e_edge / deg_e.clamp(min=1.0).unsqueeze(-1)
+
+        # WISP 2-cell face disagreement energy weighted by learned path weights w_{f,k}.
+        e_path = h_ref.new_zeros((num_nodes, k))
+        if groups:
+            if is_ortho2:
+                deg_p = h_ref.new_zeros((num_nodes, k))
+                paths = self._build_path_terms_ortho2(
+                    f_src, f_tgt, groups, weights, deg_p, 1.0, node_type=node_type
+                )
+            else:
+                deg_p = h_ref.new_zeros((num_nodes, k, ds, ds))
+                paths = self._build_path_terms(
+                    f_src, f_tgt, groups, weights, deg_p, 1.0, node_type=node_type
+                )
+            w_sum = h_ref.new_zeros((num_nodes, k))
+            for nodes, t, w_k, alpha_v, alpha_share in paths:
+                if self.path_mode == "holonomy":
+                    v0, vL = nodes
+                    diff = x[v0] - (_rot2(t[0], t[1], x[vL]) if is_ortho2 else _mv(t, x[vL]))
+                    e_sq = w_k * diff.square().sum(dim=-1)
+                    e_path.index_add_(0, v0, e_sq)
+                    e_path.index_add_(0, vL, e_sq)
+                    w_sum.index_add_(0, v0, w_k)
+                    w_sum.index_add_(0, vL, w_k)
+                else:
+                    tx = _rot2(t[0], t[1], x[nodes]) if is_ortho2 else _mv(t, x[nodes])  # [P, L+1, K, ds]
+                    if alpha_share is not None and alpha_v is not None:
+                        z_bar = (alpha_share[:, :, None, None] * tx).sum(dim=1, keepdim=True)
+                        mult = w_k.unsqueeze(1) * alpha_v.unsqueeze(-1)
+                    else:
+                        z_bar = tx.mean(dim=1, keepdim=True)
+                        mult = w_k.unsqueeze(1).expand(-1, nodes.size(1), -1)
+                    e_sq = mult * (tx - z_bar).square().sum(dim=-1)  # [P, L+1, K]
+                    flat_n = nodes.reshape(-1)
+                    e_path.index_add_(0, flat_n, e_sq.reshape(-1, k))
+                    w_sum.index_add_(0, flat_n, mult.reshape(-1, k))
+            e_path = e_path / w_sum.clamp(min=1e-6)
+        return e_edge, e_path
+
     def forward(self, h0: torch.Tensor, edge_index: torch.Tensor, rel: torch.Tensor,
                 self_inverse: torch.Tensor, groups, weights, num_nodes: int,
                 edge_type: torch.Tensor | None = None,
-                node_type: torch.Tensor | None = None) -> torch.Tensor:
+                node_type: torch.Tensor | None = None,
+                capture_readout_state: bool = False) -> torch.Tensor:
         alpha = h0.new_zeros(()) if self.disable_anchor else torch.sigmoid(self.theta_alpha)
         self.last_branch_gate = None
         self.last_ego_gate = None
@@ -1121,6 +1222,25 @@ class ExplicitPathSheafEncoder(nn.Module):
             attn_stats = (ctx_rms, onehop_mass)
         if self.final_norm is not None:
             z = self.final_norm(z)
+        if capture_readout_state:
+            p_state = (
+                r_p if r_p is not None
+                else (z_path if z_path is not None else (z_edge - h0))
+            )
+            e_edge, e_path = self._edge_and_path_energies(
+                z_edge, edge_index, rel, self_inverse, groups, weights,
+                num_nodes, edge_type, node_type, static_f_src, static_f_tgt,
+            )
+            self.last_readout_state = SheafReadoutState(
+                h0=h0,
+                z_edge=z_edge,
+                z_path=p_state,
+                e_edge=e_edge,
+                e_path=e_path,
+                ds=self.ds,
+            )
+        else:
+            self.last_readout_state = None
         with torch.no_grad():
             e_mean = sum(d[0] for d in self._layer_diag) / float(self.num_layers)
             eff_e_mean = sum(d[3] for d in self._layer_diag) / float(self.num_layers)

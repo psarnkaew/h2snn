@@ -10,6 +10,7 @@ from src.configs.config import TrainConfig, reject_full_batch_nc_options
 from src.data.graph_faces import build_typed_path_face_groups
 from src.data.wisp_tasks import build_graph_wisp_path_groups
 from src.data.graph_classification_dataset import GraphClassificationFold
+from src.models.graph_readout import GaugeInvariantSheafReadout
 from src.models.h2snn_model import H2SNN
 from src.models.anchored_solve import check_finite_loss
 from src.trainers.stop_conditions import logged_stop_conditions
@@ -51,6 +52,9 @@ class GraphClassificationTrainer:
         self.device = torch.device(cfg.device)
         self._best_test_metrics: dict[str, float] | None = None
         self._best_epoch: int = -1
+        # Static eval splits (val/test: unshuffled, fixed draw_seed) cache `(batch_on_device,
+        # face_groups)` keyed by `(id(loader), draw_seed)`.
+        self._eval_cache: dict[tuple[int, int], list[tuple[object, tuple]]] = {}
 
     def fit(
         self,
@@ -151,6 +155,9 @@ class GraphClassificationTrainer:
                 )
                 break
 
+        if getattr(self, "_eval_cache", None) is not None:
+            self._eval_cache.clear()
+
         if self._best_test_metrics is not None:
             self.logger.info(
                 "Final epoch %d (final weights; run %d/%d, repetition %d/%d, fold %d/%d) | test_auroc: %.4f | test_acc: %.4f | test_macro_f1: %.4f | test_micro_f1: %.4f",
@@ -174,21 +181,48 @@ class GraphClassificationTrainer:
                 json.dump(self._best_test_metrics, handle, indent=2)
             self.logger.log_summary(self._best_test_metrics, prefix="best")
 
+    def _eval_batches(self, loader: DataLoader, seed: int) -> list[tuple[object, tuple]]:
+        """Materialize `(batch_on_device, face_groups)` once for a deterministic evaluation loader."""
+        cache = getattr(self, "_eval_cache", None)
+        if cache is None:
+            cache = {}
+            self._eval_cache = cache
+        key = (id(loader), int(seed))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        prepared: list[tuple[object, tuple]] = []
+        for batch in loader:
+            batch = batch.to(self.device)
+            face_groups = self.batch_path_groups(batch, seed=seed)
+            prepared.append((batch, face_groups))
+        cache[key] = prepared
+        return prepared
+
     def _run_epoch(self, loader: DataLoader, epoch: int, train: bool) -> dict[str, float]:
         self.model.train(train)
         all_logits: list[torch.Tensor] = []
         all_labels: list[torch.Tensor] = []
-        losses: list[torch.Tensor] = []  # device scalars, read once per epoch (card 14)
-        num_batches = 0
+        weighted_losses: list[torch.Tensor] = []  # device scalars, read once per epoch (card 14)
+        total_graphs = 0
+        seed = self.draw_seed(epoch, train)
 
-        for batch in loader:
-            batch = batch.to(self.device)
+        if train:
+            batch_iter = ((batch.to(self.device), None) for batch in loader)
+        else:
+            batch_iter = self._eval_batches(loader, seed)
+
+        for batch, cached_faces in batch_iter:
             if train:
                 self.optimizer.zero_grad()
 
             with torch.set_grad_enabled(train):
-                logits = self.forward_batch(batch, seed=self.draw_seed(epoch, train),
-                                            epoch=epoch if train else -1)
+                logits = self.forward_batch(
+                    batch,
+                    seed=seed,
+                    epoch=epoch if train else -1,
+                    face_groups=cached_faces,
+                )
                 labels = batch.y.view(-1)
                 loss = self.criterion(logits, labels)
 
@@ -200,16 +234,17 @@ class GraphClassificationTrainer:
                                                    self.cfg.optim.grad_clip)
                 self.optimizer.step()
 
+            n_graphs = int(batch.num_graphs)
             all_logits.append(logits.detach())
             all_labels.append(labels.detach())
-            losses.append(loss.detach())
-            num_batches += 1
+            weighted_losses.append(loss.detach().to(torch.float64) * n_graphs)
+            total_graphs += n_graphs
 
         all_logits_t = torch.cat(all_logits, dim=0)
         all_labels_t = torch.cat(all_labels, dim=0)
-        loss_sum = float(torch.stack(losses).sum()) if losses else 0.0
+        loss_sum = float(torch.stack(weighted_losses).sum()) if weighted_losses else 0.0
         metrics = {
-            "loss": loss_sum / max(1, num_batches),
+            "loss": loss_sum / max(1, total_graphs),
             **compute_graph_classification_metrics(all_logits_t, all_labels_t),
         }
         if train:
@@ -261,10 +296,17 @@ class GraphClassificationTrainer:
             return self.cfg.seed + epoch
         return self.cfg.seed
 
-    def forward_batch(self, batch, seed: int | None = None, epoch: int = -1) -> torch.Tensor:
+    def forward_batch(
+        self,
+        batch,
+        seed: int | None = None,
+        epoch: int = -1,
+        face_groups: tuple | None = None,
+    ) -> torch.Tensor:
         """Logits of one PyG batch: path cells, encoder, graph readout. `epoch` sets the anchored
         solver's fixed tolerance schedule (-1 = evaluation, the final tolerance)."""
-        face_groups = self.batch_path_groups(batch, seed=self.cfg.seed if seed is None else seed)
+        if face_groups is None:
+            face_groups = self.batch_path_groups(batch, seed=self.cfg.seed if seed is None else seed)
         encoded = self.model.encode(
             x=batch.x,
             node_type=batch.node_type,
@@ -274,6 +316,11 @@ class GraphClassificationTrainer:
             num_nodes=batch.num_nodes,
             epoch=epoch,
         )
+        if isinstance(self.model.graph_readout, GaugeInvariantSheafReadout):
+            assert encoded.readout_state is not None
+            return self.model.graph_readout(
+                encoded.readout_state, batch.node_type, batch.batch, batch.num_graphs
+            )
         return self.model.graph_readout(  # type: ignore[misc]
             encoded.representation, batch.batch, batch.num_graphs
         )
