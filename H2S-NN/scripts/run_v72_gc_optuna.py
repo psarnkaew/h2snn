@@ -76,7 +76,6 @@ def _build_cfg(
             "graph_pooling": pooling,
             "classifier_hidden_dim": int(hp["classifier_hidden_dim"]),
             "classifier_dropout": float(hp["classifier_dropout"]),
-            "feature_dropout": float(hp.get("feature_dropout", 0.0)),
         },
         "optim": {
             "name": "adamw",
