@@ -32,6 +32,7 @@ from torch import nn
 from src.configs.config import TrainConfig, is_literature_row, literature_lengths
 from src.data.link_pred_structures import PreparedLinkPredData
 from src.data.structures import FaceGroup, PreparedH2SData, ScopeIndex, face_lengths_of
+from src.models.cochain_gc import InjectiveCochainSheafGC
 from src.models.graph_readout import GaugeInvariantSheafReadout, GraphReadout
 from src.models.link_readout import LinkPredictionReadout
 from src.models.map_operators import (
@@ -644,7 +645,7 @@ class H2SNN(nn.Module):
             representation_dim += d
         self.readout: nn.Sequential | None = None
         self.link_readout: LinkPredictionReadout | None = None
-        self.graph_readout: GraphReadout | GaugeInvariantSheafReadout | None = None
+        self.graph_readout: GraphReadout | GaugeInvariantSheafReadout | InjectiveCochainSheafGC | None = None
         if self.task_type == _LINK_PREDICTION:
             self.link_readout = LinkPredictionReadout(
                 d=d,
@@ -656,7 +657,30 @@ class H2SNN(nn.Module):
                 logit_scale_init=model_config.lp_logit_scale_init,
             )
         elif self.task_type == _GRAPH_CLASSIFICATION:
-            if model_config.graph_pooling == "sheaf_gauge":
+            if model_config.graph_pooling == "sheaf_cochain":
+                if not self.explicit:
+                    raise ValueError(
+                        "model.graph_pooling='sheaf_cochain' requires model.propagation='explicit_anchored' (v7.2)."
+                    )
+                self.graph_readout = InjectiveCochainSheafGC(
+                    d=d,
+                    num_layers=model_config.explicit_layers,
+                    map_type=model_config.explicit_map_type,
+                    num_node_types=dims.num_node_types,
+                    num_relations=dims.num_relations,
+                    num_classes=dims.num_classes,
+                    face_lengths=dims.face_lengths,
+                    self_inverse_relations=dims.self_inverse_relations,
+                    dropout=model_config.explicit_layer_dropout,
+                    head_dropout=model_config.classifier_dropout,
+                    head_type=model_config.gc_cochain_head,
+                    head_hidden_dim=model_config.classifier_hidden_dim,
+                    pool_mode=model_config.gc_cochain_pool,
+                    lap_norm=model_config.gc_cochain_lap_norm,
+                    use_cochain_12=model_config.gc_cochain_use_12,
+                    use_wisp=(self.arm != "no_path_cells"),
+                )
+            elif model_config.graph_pooling == "sheaf_gauge":
                 if not self.explicit:
                     raise ValueError(
                         "model.graph_pooling='sheaf_gauge' requires model.propagation='explicit_anchored' (v7.2)."

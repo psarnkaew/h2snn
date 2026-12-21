@@ -146,7 +146,7 @@ FEATURE_NORMALIZATIONS: tuple[str, ...] = ("none", "row")
 PROPAGATIONS: tuple[str, ...] = ("anchored", "explicit_anchored")
 EXPLICIT_MAP_TYPES: tuple[str, ...] = ("diag", "general2", "ortho2")
 # Spec v1.15 §6 GC (J6): pooling before the one Linear layer of the graph readout; tuned (M10).
-GRAPH_POOLINGS: tuple[str, ...] = ("mean", "max", "add", "attention", "sheaf_gauge")
+GRAPH_POOLINGS: tuple[str, ...] = ("mean", "max", "add", "attention", "sheaf_gauge", "sheaf_cochain")
 # v3-B arms (spec §6): every arm is a configuration of the one model under `propagation: anchored`
 # (same WISP draw, maps, anchor, head). Comparison rows; "full" is the model; never tuned.
 V3B_ARMS: tuple[str, ...] = ("full", "covering_only", "hub_A", "closure_only", "no_path_cells",
@@ -1515,6 +1515,10 @@ class ModelConfig:
     label_channel_prune_backtrack: bool = False
     label_channel_fusion: str = "linear"
     multilabel_logit_norm: bool = False
+    gc_cochain_head: str = "linear"
+    gc_cochain_pool: str = "sum_mean"
+    gc_cochain_lap_norm: str = "unnorm"
+    gc_cochain_use_12: bool = True
 
     def v4_lean_keys_on(self) -> tuple[str, ...]:
         """The v4-lean keys set to a value other than off (names); empty = the fe25277 model."""
@@ -2139,6 +2143,10 @@ EXTRA_DEFAULT_PACK_KEYS: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("model", "label_channel_prune_backtrack"), False),
     (("model", "label_channel_fusion"), "linear"),
     (("model", "multilabel_logit_norm"), False),
+    (("model", "gc_cochain_head"), "linear"),
+    (("model", "gc_cochain_pool"), "sum_mean"),
+    (("model", "gc_cochain_lap_norm"), "unnorm"),
+    (("model", "gc_cochain_use_12"), True),
 )
 V4_LEAN_FEATURELESS_INITS: tuple[str, ...] = ("embedding", "hybrid_d3", "type_only")
 

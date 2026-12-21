@@ -197,6 +197,138 @@ class V72GCReadoutAndSpeedTests(unittest.TestCase):
             self.assertTrue(any(g > 0.0 for g in grads))
             logger.close()
 
+    def test_sheaf_cochain_so2k_gauge_and_permutation_invariance(self) -> None:
+        from src.models.cochain_gc import InjectiveCochainSheafGC
+
+        torch.manual_seed(17)
+        n, d, k = 12, 16, 8
+        num_types, num_rels, num_classes = 4, 2, 3
+        batch = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2])
+        node_type = torch.randint(0, num_types, (n,))
+        edge_index = torch.tensor([[0, 1, 2, 4, 5, 6, 8, 9, 10], [1, 2, 3, 5, 6, 7, 9, 10, 11]])
+        edge_type = torch.randint(0, num_rels, (edge_index.size(1),))
+        graph_id = torch.tensor([0, 1, 2])
+        fgs = build_graph_wisp_path_groups(edge_index, edge_type, node_type, batch, graph_id, (0, 1), 4, 3, 0)
+
+        # (1) Exact per-node per-plane SO(2)^K gauge equivariance/invariance for ortho2!
+        mod = InjectiveCochainSheafGC(
+            d=d, num_layers=2, map_type="ortho2", num_node_types=num_types, num_relations=num_rels,
+            num_classes=num_classes, face_lengths=(2, 3), self_inverse_relations=(0, 1),
+            dropout=0.0, head_dropout=0.0, head_type="mlp", head_hidden_dim=16,
+            pool_mode="sum_mean_max", lap_norm="aug_norm",
+        )
+        mod.eval()
+        h0 = torch.randn(n, d)
+        theta = (torch.rand(n, k) * 2 - 1) * math.pi
+        h0_rot = _rotate_stalks(h0, theta)
+        maps_orig = [
+            ((torch.rand(edge_index.size(1), k) * 2 - 1) * math.pi,
+             (torch.rand(edge_index.size(1), k) * 2 - 1) * math.pi)
+            for _ in range(2)
+        ]
+        maps_rot = [
+            (fs - theta[edge_index[0]], ft - theta[edge_index[1]])
+            for fs, ft in maps_orig
+        ]
+        with torch.no_grad():
+            st1, lm1, g1, _ = mod._propagate_from_h0(h0, node_type, edge_index, edge_type, fgs, batch, 3, override_maps=maps_orig)
+            st2, lm2, g2, _ = mod._propagate_from_h0(h0_rot, node_type, edge_index, edge_type, fgs, batch, 3, override_maps=maps_rot)
+            # Check equivariance of every layer state!
+            for s1, s2 in zip(st1, st2):
+                self.assertLess(float((_rotate_stalks(s1, theta) - s2).abs().max()), 1e-4)
+            # Check exact invariance of graph logits!
+            out1 = mod.readout_from_states(st1, lm1, g1, edge_index, edge_type, batch, 3)
+            out2 = mod.readout_from_states(st2, lm2, g2, edge_index, edge_type, batch, 3)
+            self.assertLess(float((out1 - out2).abs().max()), 1e-4)
+
+        # (2) Exact node permutation invariance for both diag and ortho2!
+        perm = torch.randperm(n)
+        inv_perm = torch.empty_like(perm)
+        inv_perm[perm] = torch.arange(n)
+        ei_p = inv_perm[edge_index]
+        for mt in ("diag", "ortho2"):
+            for ht in ("linear", "mlp"):
+                m = InjectiveCochainSheafGC(
+                    d=d, num_layers=2, map_type=mt, num_node_types=num_types, num_relations=num_rels,
+                    num_classes=num_classes, face_lengths=(2, 3), self_inverse_relations=(0, 1),
+                    dropout=0.0, head_dropout=0.0, head_type=ht, head_hidden_dim=16,
+                    pool_mode="sum_mean_max", lap_norm="unnorm",
+                )
+                m.eval()
+                fgs_p = build_graph_wisp_path_groups(ei_p, edge_type, node_type[perm], batch[perm], graph_id, (0, 1), 4, 3, 0)
+                # Note: WISP draws per anchor_index in batch order; pass directly permuted face groups for exact node-index permutation check.
+                from dataclasses import replace as _rep
+                fgs_mapped = tuple(_rep(g, face_node_index=inv_perm[g.face_node_index]) for g in fgs)
+                with torch.no_grad():
+                    y1 = m(node_type, edge_index, edge_type, fgs, batch, 3)
+                    y2 = m(node_type[perm], ei_p, edge_type, fgs_mapped, batch[perm], 3)
+                self.assertLess(float((y1 - y2).abs().max()), 1e-4, f"perm {mt}/{ht}")
+
+    def test_sheaf_cochain_batch_parity_wisp_cache_and_grads_on_mutag(self) -> None:
+        from src.models.cochain_gc import InjectiveCochainSheafGC
+
+        data_root = Path(__file__).resolve().parent.parent / "data"
+        if not (data_root / "GC" / "MUTAG").exists() and not (data_root / "MUTAG").exists():
+            self.skipTest("MUTAG dataset not present")
+
+        def make_cfg(bs: int, mt: str, ht: str, tmp: str) -> TrainConfig:
+            return TrainConfig.from_dict({
+                "data": {
+                    "dataset_name": "mutag", "root": str(data_root),
+                    "graph_batch_size": bs, "graph_eval_batch_size": bs,
+                    "wisp_walks_per_anchor": 8, "wisp_max_length": 4,
+                    "resample_paths": False,
+                },
+                "model": {
+                    "d": 16, "propagation": "explicit_anchored", "arm": "full",
+                    "checkpointing": False, "explicit_map_type": mt, "explicit_layers": 2,
+                    "graph_pooling": "sheaf_cochain", "gc_cochain_head": ht,
+                    "gc_cochain_pool": "sum_mean_max", "gc_cochain_lap_norm": "aug_norm",
+                    "classifier_hidden_dim": 16, "classifier_dropout": 0.0, "explicit_layer_dropout": 0.0,
+                },
+                "output_dir": tmp, "exp_name": f"c_{mt}_{ht}", "device": "cpu", "seed": 0, "epochs": 2,
+            })
+
+        with TemporaryDirectory() as tmp:
+            for mt, ht in (("diag", "linear"), ("ortho2", "mlp")):
+                cfg1 = make_cfg(1, mt, ht, tmp)
+                cfg7 = make_cfg(7, mt, ht, tmp)
+                fold1 = build_graph_classification_dataset(cfg1)
+                fold7 = build_graph_classification_dataset(cfg7)
+                torch.manual_seed(0)
+                model = build_graph_classification_model(cfg1, fold1.dims)
+                assert isinstance(model.graph_readout, InjectiveCochainSheafGC)
+                opt = torch.optim.AdamW(model.graph_readout.parameters(), lr=1e-3)
+                logger = ExperimentLogger(cfg1.exp_dir)
+                ckpt = Checkpointer(cfg1.exp_dir, metric="macro_f1", mode="max")
+                t1 = GraphClassificationTrainer(model, opt, None, cfg1, logger, ckpt)
+                t7 = GraphClassificationTrainer(model, opt, None, cfg7, logger, ckpt)
+
+                m1 = t1._run_epoch(fold1.val_loader, epoch=0, train=False)
+                m7 = t7._run_epoch(fold7.val_loader, epoch=0, train=False)
+                self.assertAlmostEqual(m1["loss"], m7["loss"], places=4)
+                self.assertAlmostEqual(m1["macro_f1"], m7["macro_f1"], places=6)
+
+                # Verify per-graph WISP cache hits on epoch 2 and finite grads flow everywhere.
+                b = next(iter(fold7.train_loader))
+                fg_uncached = build_graph_wisp_path_groups(
+                    b.edge_index, b.edge_type, b.node_type, b.batch, b.graph_id.view(-1),
+                    model.self_inverse_relations, 8, 4, 0,
+                )
+                fg_cached = t7.batch_path_groups(b, seed=0)
+                self.assertEqual(len(fg_uncached), len(fg_cached))
+                for gu, gc in zip(fg_uncached, fg_cached):
+                    self.assertEqual(gu.num_faces, gc.num_faces)
+                model.train()
+                opt.zero_grad()
+                loss = torch.nn.functional.cross_entropy(t7.forward_batch(b, seed=0, epoch=0), b.y.view(-1))
+                loss.backward()
+                edge_grad = sum(float(p.grad.abs().sum()) for p in model.graph_readout.edge_mlp.parameters() if p.grad is not None)
+                wisp_grad = sum(float(p.grad.abs().sum()) for p in model.graph_readout.face_enc.parameters() if p.grad is not None)
+                self.assertGreater(edge_grad, 0.0)
+                self.assertGreater(wisp_grad, 0.0)
+                logger.close()
+
 
 if __name__ == "__main__":
     unittest.main()

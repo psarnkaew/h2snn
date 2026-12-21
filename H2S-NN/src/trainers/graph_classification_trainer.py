@@ -10,6 +10,8 @@ from src.configs.config import TrainConfig, reject_full_batch_nc_options
 from src.data.graph_faces import build_typed_path_face_groups
 from src.data.wisp_tasks import build_graph_wisp_path_groups
 from src.data.graph_classification_dataset import GraphClassificationFold
+from src.data.structures import FaceGroup
+from src.models.cochain_gc import InjectiveCochainSheafGC
 from src.models.graph_readout import GaugeInvariantSheafReadout
 from src.models.h2snn_model import H2SNN
 from src.models.anchored_solve import check_finite_loss
@@ -55,6 +57,8 @@ class GraphClassificationTrainer:
         # Static eval splits (val/test: unshuffled, fixed draw_seed) cache `(batch_on_device,
         # face_groups)` keyed by `(id(loader), draw_seed)`.
         self._eval_cache: dict[tuple[int, int], list[tuple[object, tuple]]] = {}
+        # Per-graph deterministic WISP cache when `resample_paths=False`: keyed by `(draw_seed, graph_id)`.
+        self._graph_wisp_cache: dict[tuple[int, int], tuple[FaceGroup, ...]] = {}
 
     def fit(
         self,
@@ -157,6 +161,8 @@ class GraphClassificationTrainer:
 
         if getattr(self, "_eval_cache", None) is not None:
             self._eval_cache.clear()
+        if getattr(self, "_graph_wisp_cache", None) is not None:
+            self._graph_wisp_cache.clear()
 
         if self._best_test_metrics is not None:
             self.logger.info(
@@ -252,6 +258,93 @@ class GraphClassificationTrainer:
             metrics.update(self.model.diffusion_scalars())
         return metrics
 
+    def _cached_wisp_batch(self, batch, seed: int) -> tuple[FaceGroup, ...]:
+        """Exact per-graph_id WISP cache for deterministic draws (`resample_paths=False`).
+
+        Each graph's WISP cells depend only on that graph and `draw_seed` (spec J1 / card 14).
+        Caching per graph_id lets `train_loader` keep fresh random mini-batches every epoch while
+        computing WISP draws once per graph (bit-for-bit identical to uncached draws).
+        """
+        cache = getattr(self, "_graph_wisp_cache", None)
+        if cache is None:
+            cache = {}
+            self._graph_wisp_cache = cache
+        gids = batch.graph_id.view(-1).tolist()
+        ptr = batch.ptr.tolist()
+        edge_batch = batch.batch[batch.edge_index[0]] if batch.edge_index.size(1) > 0 else batch.batch.new_zeros((0,))
+        edge_counts = torch.bincount(edge_batch, minlength=len(gids)).tolist()
+        edge_starts = []
+        acc_e = 0
+        for c in edge_counts:
+            edge_starts.append(acc_e)
+            acc_e += c
+
+        per_len: dict[int, list[tuple[FaceGroup, int, int]]] = {}
+        device = batch.edge_index.device
+        for i, gid in enumerate(gids):
+            key = (int(seed), int(gid))
+            n_off = int(ptr[i])
+            n_end = int(ptr[i + 1])
+            e_off = int(edge_starts[i])
+            e_end = e_off + int(edge_counts[i])
+            cached = cache.get(key)
+            if cached is None:
+                local_ei = batch.edge_index[:, e_off:e_end] - n_off
+                local_et = batch.edge_type[e_off:e_end]
+                local_nt = batch.node_type[n_off:n_end]
+                local_batch = torch.zeros(n_end - n_off, dtype=torch.long, device=device)
+                local_gid = torch.tensor([gid], dtype=torch.long, device=device)
+                cached = build_graph_wisp_path_groups(
+                    edge_index=local_ei,
+                    edge_type=local_et,
+                    node_type=local_nt,
+                    batch=local_batch,
+                    graph_id=local_gid,
+                    self_inverse=self.model.self_inverse_relations,
+                    walks_per_anchor=self.cfg.data.wisp_walks_per_anchor,
+                    max_length=self.cfg.data.wisp_max_length,
+                    draw_seed=seed,
+                )
+                cache[key] = cached
+            for grp in cached:
+                if grp.num_faces > 0:
+                    per_len.setdefault(int(grp.length), []).append((grp, n_off, e_off))
+
+        merged: list[FaceGroup] = []
+        for length in sorted(per_len):
+            items = per_len[length]
+            nodes = torch.cat([g.face_node_index + no for g, no, _ in items], dim=0)
+            edges = torch.cat([g.face_edge_index + eo for g, _, eo in items], dim=0)
+            signs = torch.cat([g.face_edge_sign for g, _, _ in items], dim=0)
+            rels = torch.cat([g.relation_index for g, _, _ in items], dim=0)
+            pw = torch.cat([g.path_weight for g, _, _ in items], dim=0) if items[0][0].path_weight is not None else None
+            if items[0][0].signature_index is not None:
+                sig_parts = []
+                sig_tbl: list[tuple[int, ...]] = []
+                sig_off = 0
+                for g, _, _ in items:
+                    assert g.signature_index is not None
+                    sig_parts.append(g.signature_index + sig_off)
+                    sig_tbl.extend(g.signature_table)
+                    sig_off += len(g.signature_table)
+                sig = torch.cat(sig_parts, dim=0)
+                sig_table = tuple(sig_tbl)
+            else:
+                sig = None
+                sig_table = ()
+            merged.append(FaceGroup(
+                template_name=items[0][0].template_name,
+                node_type_sequence=items[0][0].node_type_sequence,
+                face_node_index=nodes,
+                face_edge_index=edges,
+                relation_index=rels,
+                face_edge_sign=signs,
+                path_weight=pw,
+                signature_index=sig,
+                signature_table=sig_table,
+            ))
+        return tuple(merged)
+
     def batch_path_groups(self, batch, seed: int):
         """Path cells of one batch: WISP (spec v1.15 J1; every node of each graph is an anchor;
         each graph drawn alone, so its cells do not depend on the other graphs of the batch), or,
@@ -261,6 +354,8 @@ class GraphClassificationTrainer:
             graph_id = getattr(batch, "graph_id", None)
             if graph_id is None:
                 raise ValueError("WISP graph-classification draws need each graph's `graph_id`.")
+            if not self.cfg.data.resample_paths and getattr(batch, "ptr", None) is not None:
+                return self._cached_wisp_batch(batch, seed=seed)
             return build_graph_wisp_path_groups(
                 edge_index=batch.edge_index,
                 edge_type=batch.edge_type,
@@ -307,6 +402,15 @@ class GraphClassificationTrainer:
         solver's fixed tolerance schedule (-1 = evaluation, the final tolerance)."""
         if face_groups is None:
             face_groups = self.batch_path_groups(batch, seed=self.cfg.seed if seed is None else seed)
+        if isinstance(self.model.graph_readout, InjectiveCochainSheafGC):
+            return self.model.graph_readout(
+                node_type=batch.node_type,
+                edge_index=batch.edge_index,
+                edge_type=batch.edge_type,
+                face_groups=face_groups,
+                batch=batch.batch,
+                num_graphs=batch.num_graphs,
+            )
         encoded = self.model.encode(
             x=batch.x,
             node_type=batch.node_type,
