@@ -583,3 +583,14 @@ The author asked to move lab work to TSUBAME step by step ("ทยอยเอ�
 ### 2026-12-20 05:10 — dashboard v21: audit A1/A3 rows show trial counts (author: "update the table")
 - `dash_status.py` (ops): for the 10 audit cells the progress comes from the 72d95b6 state files (scored + failed of 40), status Running, `result` empty, the old pre-fix result moved into the note. Before this the table showed the old values and DBLP A–P at 0/40.
 - Trial counts at 2026-12-20 ~04:50: HetSheaf IEEE 37+3, oag-cs 38+2, oag-eng 34+6, ogbn-mag 15, H-Pokec 23+1, PDNS 37+3; H2SGNN IEEE 40; MAGNN LP IMDB M–A 40, ACM P–P 17, DBLP A–P 2. H-Pokec and ogbn-mag stalled since 12-19 14:18 (legs ended; t4_auto skips lines of a still-live list until job 9862714 ends). Balance ~1,314. Upload → `datasets/cells` v21; sanitising grep 0.
+
+### 2026-12-21 11:45 — v7.2 GC (`exp/v72-gc-speed` c3f4943) + H100 Computational Cost re-run (9893952)
+- **Canonical version notice:** `v7.2` (`18aef4d`, `ExplicitPathSheafEncoder` + WISP) confirmed frozen canonical; all post-`v7.2` branches/designs archived (pushed `design-docs` `695a1da`).
+- **H100 Computational Cost re-run (`s56_v72fast_h2snn`, job 9893952, Done, exact `sec56_t4_v2` harness + `_unique_rows_lex` patch):**
+  - `imdb` (`tuned_v72b`, 2,985,801 params): **0.3562 s/ep**, **2.14 GB** (before: 0.3527 s/ep, 2.14 GB; steady-state unchanged within noise, warm-up ep1 26.46 s vs 3.73 s).
+  - `ogbn-mag` (`central_v72`, 161,194 params): **1.4629 s/ep**, **7.77 GB** (before: 1.4546 s/ep, 7.77 GB; steady-state unchanged within noise, **warm-up ep1 4.58 s vs 15.10 s, 3.3× faster**).
+- **Lab GPU Graph Classification (`v7.2 + WISP + sheaf_gauge`, HetSheaf protocol, 500 epochs, patience 50, `bs=32 / eval=128`):**
+  - **MUTAG (lab 22397, RTX 3090) — Done (60/60 trials + 5 final seeds 0–4):** Macro-F1 **80.87 ± 2.89**, Micro-F1 **82.00 ± 2.74**, ROC-AUC **92.50 ± 3.78** (best trial 49: `d=32, diag, L=4, 2b=1, r=16, l_max=3, lr=3.25e-4, wd=0.05`, 165,055 params; per-seed Macro-F1 `[84.00, 79.17, 78.02, 79.17, 84.00]`).
+  - **ENZYMES (lab 22398, RTX 3090) — Running (12/60 trials):** top trial so far T11 `testF1=63.99` (`testAUC=86.28`), T10 `testF1=63.60` (`valF1=60.93`), T07 `testF1=63.34` (already above HetSheaf 62.36 in seed-0 tuning).
+  - **PROTEINS (lab 22399, RTX A6000) — Running (13/60 trials):** top trial so far T08 `testF1=80.69` (`testAUC=84.61`, `valL=0.4474`, above HetSheaf 80.55 in seed-0 tuning), best val T12 `valF1=74.26` (`testF1=78.35`).
+- Note: external web dashboard upload (`datasets/cells` v22) not executed here (no upload script/endpoint in this workspace); status recorded in this log.
